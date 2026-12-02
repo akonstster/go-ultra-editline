@@ -1,6 +1,7 @@
 package app.goultra.transfer.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -11,6 +12,7 @@ import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -57,28 +59,107 @@ import androidx.compose.ui.unit.sp
 import app.goultra.transfer.camera.Project
 import app.goultra.transfer.camera.ProjectClip
 import app.goultra.transfer.camera.ProjectAudioClip
-import app.goultra.transfer.camera.Multicam
+import app.goultra.transfer.camera.AudioLane
+import app.goultra.transfer.camera.AudioOverlap
+import app.goultra.transfer.camera.audioClipsOverlap
+import app.goultra.transfer.camera.MulticamGroup
+import app.goultra.transfer.camera.MulticamCutaway
+import app.goultra.transfer.camera.PositionedText
 import app.goultra.transfer.camera.MulticamTake
 import app.goultra.transfer.camera.TrackAudio
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-private data class AudioRow(val clip: ProjectAudioClip, val row: Int)
-private data class EndTrimPan(val clip: ProjectAudioClip, val downX: Float, val scroll: Float, val x: Float)
+internal data class AudioRow(val clip: ProjectAudioClip, val row: Int)
+private data class AudioTrimPan(val clip: ProjectAudioClip, val edit: AudioEdit, val downX: Float, val scroll: Float, val x: Float)
 
-private fun audioRows(clips: List<ProjectAudioClip>): List<AudioRow> {
-    val ends = mutableListOf<Long>()
-    return clips.sortedBy { it.startMs }.map { clip ->
-        val row = ends.indexOfFirst { it <= clip.startMs }
-        if (row < 0) {
-            ends.add(clip.endMs)
-            AudioRow(clip, ends.lastIndex)
-        } else {
-            ends[row] = clip.endMs
-            AudioRow(clip, row)
+private fun overlapControl(overlap: AudioOverlap, rows: List<AudioRow>, g: TimelineGeometry,
+                           scroll: Float, width: Float, rowHeight: Float, inset: Float): Offset? {
+    val start = g.rawX(overlap.start, scroll)
+    val end = g.rawX(overlap.end, scroll)
+    if (end < 0 || start > width) return null
+    val x = start + minOf(inset, (end - start) / 2f)
+    val row = rows.first { it.clip.id == overlap.right.id }.row
+    return Offset(x, (row + 0.55f) * rowHeight)
+}
+
+private fun overlapAt(overlaps: List<AudioOverlap>?, at: Long): AudioOverlap? =
+    overlaps?.firstOrNull { at >= it.start && at < it.end }
+
+private fun audioBandOffset(clip: ProjectAudioClip, at: Long, overlaps: List<AudioOverlap>?, rowHeight: Float): Float =
+    if (overlapAt(overlaps, at)?.right?.id == clip.id) rowHeight / 2f else 0f
+
+internal fun audioRows(clips: List<ProjectAudioClip>, lane: AudioLane = AudioLane(clips)): List<AudioRow> {
+    val masters = lane.crossfadeGroups.filter { group -> group.any { MulticamGroup.isMaster(it.id) } }
+    val rows = masters.flatMap { group -> group.map { AudioRow(it, 0) } }.toMutableList()
+    val ordered = lane.crossfadeGroups.filterNot { it in masters }
+        .sortedWith(compareBy<List<ProjectAudioClip>> { group -> group.none { it.lane != null } }
+            .thenBy { group -> group.minOf { it.startMs } })
+    for (group in ordered) {
+        val preferred = group.sortedBy { it.startMs }.firstNotNullOfOrNull { it.lane } ?: 0
+        var row = preferred
+        while (rows.any { item -> item.row == row && group.any { audioClipsOverlap(it, item.clip) } }) row++
+        rows += group.map { AudioRow(it, row) }
+    }
+    return rows.sortedBy { it.clip.startMs }
+}
+
+private fun storedAudioRows(clips: List<ProjectAudioClip>, rows: List<AudioRow>): List<ProjectAudioClip> {
+    val byId = rows.associate { it.clip.id to it.row }
+    return clips.map { clip -> byId[clip.id]?.let { clip.copy(lane = it) } ?: clip }
+}
+
+private fun AudioOverlap.pair(): Set<String> = setOf(left.id, right.id)
+
+internal fun placeAudioInRow(clips: List<ProjectAudioClip>, id: String, startMs: Long, target: Int): List<ProjectAudioClip> {
+    if (MulticamGroup.isMaster(id)) return clips
+    val mix = AudioLane(clips)
+    val current = audioRows(clips, mix)
+    val moving = current.firstOrNull { it.clip.id == id } ?: return clips
+    if (moving.row == target && moving.clip.startMs == startMs) return clips
+    val stable = storedAudioRows(clips, current)
+    val existingFades = mix.intersections.filter { it.crossfade && id !in it.pair() }.map { it.pair() }
+    val otherRows = current.filterNot { it.clip.id == id }.associate { it.clip.id to it.row }
+    val proposed = moving.clip.copy(startMs = startMs, crossfades = emptyMap())
+    for (row in target..maxOf(target, (current.maxOfOrNull { it.row } ?: 0) + 1)) {
+        if (row != target && current.any { it.row == row && it.clip.id != id && audioClipsOverlap(it.clip, proposed) }) continue
+        val adjusted = stable.map { clip ->
+            if (clip.id == id) proposed.copy(lane = row)
+            else clip.copy(crossfades = clip.crossfades - id)
+        }
+        val nextMix = AudioLane(adjusted)
+        val next = audioRows(adjusted, nextMix)
+        val nextFades = nextMix.intersections.filter { it.crossfade }.map { it.pair() }.toSet()
+        if (next.any { it.clip.id == id && it.row == row } &&
+            next.none { it.clip.id != id && otherRows[it.clip.id] != it.row } &&
+            nextFades.containsAll(existingFades)) return adjusted
+    }
+    return clips
+}
+
+internal fun separateAudioCrossfade(clips: List<ProjectAudioClip>, leftId: String, rightId: String): List<ProjectAudioClip> {
+    val lane = AudioLane(clips)
+    if (lane.intersections.none { it.crossfade && it.pair() == setOf(leftId, rightId) }) return clips
+    val current = audioRows(clips, lane)
+    val adjusted = storedAudioRows(clips, current).map { clip ->
+        when (clip.id) {
+            leftId -> clip.copy(crossfades = clip.crossfades + (rightId to false))
+            rightId -> clip.copy(crossfades = clip.crossfades - leftId)
+            else -> clip
         }
     }
+    val groups = AudioLane(adjusted).crossfadeGroups
+    val right = groups.first { group -> group.any { it.id == rightId } }
+    val moving = if (right.any { MulticamGroup.isMaster(it.id) }) groups.first { group -> group.any { it.id == leftId } }
+        else right
+    val ids = moving.map { it.id }.toSet()
+    val from = current.first { it.clip.id in ids }.row
+    val row = generateSequence(from + 1) { it + 1 }.first { candidate ->
+        current.none { item -> item.row == candidate && item.clip.id !in ids &&
+            moving.any { audioClipsOverlap(it, item.clip) } }
+    }
+    return adjusted.map { if (it.id in ids) it.copy(lane = row) else it }
 }
 
 /**
@@ -106,16 +187,29 @@ internal fun ProjectTimeline(
     onShotSelected: (Long) -> Unit,
     onResult: () -> Unit,
     onInspect: (MulticamTake, Long?) -> Unit,
+    onCutawayLibrary: () -> Unit,
+    onEditCutaway: (MulticamCutaway, Long) -> Unit,
     onSeek: (Long, String?) -> Unit,
+    verticalScroll: ScrollState,
+    captions: List<PositionedText>,
+    captionVideoIndex: Int?,
+    onCaptionVideoSelected: (Int) -> Unit,
+    selectedCaption: String?,
+    onCaptionDeselect: () -> Unit,
+    onCaptionTools: () -> Unit,
+    onCaptionTap: (PositionedText?, Long) -> Unit,
+    onMoveCaption: (PositionedText, Long, Long) -> Unit,
 ) {
     val density = LocalDensity.current
     val context = LocalContext.current
+    var verticalZoom by remember(p.id) { mutableFloatStateOf(1f) }
+    var zoomScrollTarget by remember(p.id) { mutableStateOf<Float?>(null) }
     val edge = with(density) { TIMELINE_EDGE.toPx() }
     val joint = with(density) { TIMELINE_JOINT.toPx() }
-    val videoHeight = if (p.clips.isEmpty()) 0.dp else TIMELINE_VIDEO_H
+    val videoHeight = if (p.clips.isEmpty()) 0.dp else TIMELINE_VIDEO_H * verticalZoom
     val videoH = with(density) { videoHeight.toPx() }
-    val musicH = with(density) { TIMELINE_MUSIC_H.toPx() }
-    val trimWidth = with(density) { 16.dp.toPx() }
+    val audioRowHeight = with(density) { (TIMELINE_MUSIC_H * verticalZoom).toPx() }
+    val trimWidth = with(density) { 28.dp.toPx() }
     val snapWidth = with(density) { 6.dp.toPx() }
     val beatSpacing = with(density) { 8.dp.toPx() }
     val trimEdge = with(density) { 32.dp.toPx() }
@@ -124,9 +218,19 @@ internal fun ProjectTimeline(
     val dropHead = with(density) { 15.dp.toPx() }
 
     val starts = remember(p.clips) { startsOf(p.clips) }
-    val totalMs = maxOf(p.clips.sumOf { it.durationMs }, p.audioEndMs)
-    val activeAudioId = vm.activeAudioClip(p)?.id
-    val audio = remember(p.audioClips) { audioRows(p.audioClips.filter { it.durationMs > 0L }) }
+    val videoEnd = remember(p.clips) { p.clips.sumOf { it.durationMs } }
+    val totalMs = maxOf(videoEnd, p.audioEndMs)
+    val activeAudioId = vm.selectedAudioId?.takeIf { id -> p.audioClips.any { it.id == id } }
+    val lane = remember(p.audioClips) { AudioLane(p.audioClips) }
+    val audio = remember(lane) { audioRows(p.audioClips, lane) }
+    val audioRowCount = (audio.maxOfOrNull { it.row } ?: -1) + 1
+    val overlaps = remember(lane) { lane.intersections.filter { it.crossfade } }
+    val fadesByClip = remember(overlaps) {
+        overlaps.filter { it.crossfade }.flatMap { listOf(it.left.id to it, it.right.id to it) }
+            .groupBy({ it.first }, { it.second })
+    }
+    val overlapsNow by rememberUpdatedState(overlaps)
+    val fadesNow by rememberUpdatedState(fadesByClip)
     val periods = remember(audio) { audio.associate { it.clip.id to typicalBeatSpacing(it.clip.source.beats) } }
     val uris = p.audioClips.map { it.source.uri }.distinct()
     val peaks = remember(uris, vm.musicVersion) { uris.associateWith(vm::musicPeaks) }
@@ -140,21 +244,32 @@ internal fun ProjectTimeline(
     var zoomClock by remember(p.id) { mutableStateOf<Long?>(null) }
     var pendingAudio by remember(p.id) { mutableStateOf<ProjectAudioClip?>(null) }
     var pendingBeat by remember(p.id) { mutableStateOf<Long?>(null) }
-    var trimPan by remember(p.id) { mutableStateOf<EndTrimPan?>(null) }
+    var pendingRow by remember(p.id) { mutableStateOf<Int?>(null) }
+    val displayedRowCount = audioRowCount + if (pendingRow != null) 1 else 0
+    val musicHeight = TIMELINE_MUSIC_H * (displayedRowCount * verticalZoom)
+    var rowDragY by remember(p.id) { mutableFloatStateOf(0f) }
+    var trimPan by remember(p.id) { mutableStateOf<AudioTrimPan?>(null) }
+    var headTravelPx by remember(p.id) { mutableFloatStateOf(0f) }
     var dropSelection by selectedDrop
     var dropEditorClipId by editorClipId
     var draggedFrom by remember(p.id) { mutableStateOf<DropSelection?>(null) }
     var draggedDrop by remember(p.id) { mutableStateOf<DropSelection?>(null) }
     var draggingAngle by remember(p.id) { mutableStateOf(false) }
     var groupDrag by remember(p.id) { mutableStateOf<Float?>(null) }
+    var draggedGroupId by remember(p.id) { mutableStateOf<String?>(null) }
 
     // The gesture and draw lambdas outlive a composition: they read what stands now, never a list captured once.
     val startsNow by rememberUpdatedState(starts)
     val totalNow by rememberUpdatedState(totalMs)
     val audioNow by rememberUpdatedState(audio)
+    val rowCountNow by rememberUpdatedState(audioRowCount)
+    val rowHeightNow by rememberUpdatedState(audioRowHeight)
+    val videoHeightNow by rememberUpdatedState(videoH)
     val periodsNow by rememberUpdatedState(periods)
     val selectedNow by rememberUpdatedState(activeAudioId)
     val seekNow by rememberUpdatedState(onSeek)
+    val deselectCaption by rememberUpdatedState(onCaptionDeselect)
+    val selectCaptionVideo by rememberUpdatedState(onCaptionVideoSelected)
     val resultNow by rememberUpdatedState(onResult)
     val selectShotNow by rememberUpdatedState(onShotSelected)
     val auditionNow by rememberUpdatedState(audition)
@@ -164,6 +279,9 @@ internal fun ProjectTimeline(
 
     fun zoomNow(): Float = (fitZoom(totalNow, width, edge) * zoomMul).coerceIn(0f, TIMELINE_MAX_PX_PER_MS)
     fun geomNow(): TimelineGeometry = TimelineGeometry(startsNow, totalNow, zoomNow(), edge, width)
+    fun visibleScroll(): Float = scroll - headTravelPx
+    fun rowAt(y: Float): Int = (y / rowHeightNow).toInt()
+        .coerceIn(0, rowCountNow)
     fun jumpDrop(clip: ProjectAudioClip, at: Long) {
         dropEditorClipId = clip.id
         dropSelection = DropSelection(clip.id, at)
@@ -186,6 +304,27 @@ internal fun ProjectTimeline(
     }
     // A zoom, a shorter project or another screen width may leave the lane scrolled past its end.
     LaunchedEffect(zoomMul, width, totalMs) { scroll = scroll.coerceIn(0f, geomNow().maxScroll) }
+    LaunchedEffect(pendingRow != null, verticalScroll) {
+        if (pendingRow == null) return@LaunchedEffect
+        var last = 0L
+        while (true) withFrameNanos { now ->
+            val seconds = if (last == 0L) 0f else ((now - last) / 1e9f).coerceIn(0f, 0.05f)
+            last = now
+            if (pendingRow == null) return@withFrameNanos
+            val viewport = verticalScroll.viewportSize.toFloat()
+            val edgeSize = minOf(trimEdge, viewport / 3f)
+            if (edgeSize <= 0f) return@withFrameNanos
+            val pressure = when {
+                rowDragY < edgeSize -> (rowDragY - edgeSize) / edgeSize
+                rowDragY > viewport - edgeSize -> (rowDragY - viewport + edgeSize) / edgeSize
+                else -> 0f
+            }.coerceIn(-1f, 1f)
+            if (pressure != 0f) {
+                verticalScroll.dispatchRawDelta(pressure * trimSpeed * seconds)
+                pendingRow = rowAt(rowDragY + verticalScroll.value - videoHeightNow)
+            }
+        }
+    }
     LaunchedEffect(trimPan?.clip?.id) {
         if (trimPan == null) return@LaunchedEffect
         var previousFrame = 0L
@@ -203,6 +342,17 @@ internal fun ProjectTimeline(
                     pan.x < edgeSize -> (pan.x - edgeSize) / edgeSize
                     else -> 0f
                 }.coerceIn(-1f, 1f)
+                if (pan.edit == AudioEdit.START) {
+                    val speed = minOf(trimSpeed, g.pxPerMs * 12_000f)
+                    val travel = (headTravelPx - push * speed * seconds)
+                        .coerceIn(0f, pan.scroll + pan.clip.fromMs * g.pxPerMs)
+                    if (travel != headTravelPx) {
+                        headTravelPx = travel
+                        val delta = ((pan.x - pan.downX - travel) / g.pxPerMs).roundToLong()
+                        pendingAudio = previewMulticamHead(pan.clip, delta)
+                    }
+                    return@withFrameNanos
+                }
                 if (push == 0f) return@withFrameNanos
                 val next = (scroll + push * trimSpeed * seconds).coerceIn(0f, endTrimScrollLimit(g, pan.clip))
                 if (next != scroll) {
@@ -258,16 +408,43 @@ internal fun ProjectTimeline(
             }
         }
     }
-    // Once a pinch starts, keep it exclusive until both fingers are up. The visible playhead is the zoom anchor.
+    LaunchedEffect(verticalZoom) {
+        val target = zoomScrollTarget ?: return@LaunchedEffect
+        withFrameNanos { verticalScroll.dispatchRawDelta(target - verticalScroll.value) }
+        zoomScrollTarget = null
+    }
+    // A pinch locks to its dominant axis. In time it follows the playhead, in height it follows the fingers.
     val pinch = Modifier.pointerInput(p.id, p.clips) {
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            var axis: Orientation? = null
+            var initialSpan: Offset? = null
             try {
                 do {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
                     if (event.changes.count { it.pressed } >= 2 && zoomClock == null) zoomClock = drawMusicMs ?: clockNow
                     val anchorMs = zoomClock ?: continue
                     event.changes.forEach { it.consume() }
+                    val fingers = event.changes.filter { it.pressed && it.previousPressed }
+                    if (fingers.size != 2) continue
+                    val (first, second) = fingers
+                    val span = Offset(abs(first.position.x - second.position.x), abs(first.position.y - second.position.y))
+                    val initial = initialSpan ?: span.also { initialSpan = it }
+                    if (axis == null) {
+                        val change = span - initial
+                        if (maxOf(abs(change.x), abs(change.y)) < 5.dp.toPx()) continue
+                        axis = if (abs(change.y) > abs(change.x)) Orientation.Vertical else Orientation.Horizontal
+                    }
+                    if (axis == Orientation.Vertical) {
+                        val previous = abs(first.previousPosition.y - second.previousPosition.y)
+                        if (previous < 12.dp.toPx()) continue
+                        val next = (verticalZoom * span.y / previous).coerceIn(0.65f, 3f)
+                        if (next == verticalZoom) continue
+                        val anchor = event.calculateCentroid().y - verticalScroll.value
+                        zoomScrollTarget = verticalZoomScroll(zoomScrollTarget ?: verticalScroll.value.toFloat(), anchor, next / verticalZoom)
+                        verticalZoom = next
+                        continue
+                    }
                     val zoomChange = event.calculateZoom()
                     val fitNow = fitZoom(totalNow, width, edge)
                     if (zoomChange == 1f || fitNow <= 0f || fitNow >= TIMELINE_MAX_PX_PER_MS) continue
@@ -287,11 +464,11 @@ internal fun ProjectTimeline(
         }
     }
 
+    Column(Modifier.then(pinch)) {
     Box(
-        Modifier.fillMaxWidth().height(videoHeight + if (audio.isNotEmpty()) TIMELINE_MUSIC_H else 0.dp)
+        Modifier.fillMaxWidth().height(videoHeight + musicHeight)
             .clipToBounds()
             .onSizeChanged { width = it.width.toFloat() }
-            .then(pinch)
             .scrollable(scrollState, Orientation.Horizontal),
     ) {
         Lane(
@@ -300,9 +477,14 @@ internal fun ProjectTimeline(
             frames = frames,
             offline = offline,
             audio = audio,
+            overlaps = overlaps,
+            fadesByClip = fadesByClip,
             activeAudioId = activeAudioId,
+            lockMasterAudio = !showAngles,
+            multicamNames = p.multicamGroups.associate { it.file to it.name },
             pendingAudio = { pendingAudio },
             pendingBeat = { pendingBeat },
+            pendingRow = { pendingRow },
             dropSelection = { draggedDrop ?: dropSelection },
             draggedFrom = { draggedFrom },
             audioBeats = audioBeats,
@@ -311,36 +493,42 @@ internal fun ProjectTimeline(
             clockMs = zoomClock ?: clockMs,
             playhead = { zoomClock ?: drawMusicMs ?: clockMs },
             shotHighlight = shotHighlight,
+            selectedVideo = captionVideoIndex,
             videoH = videoH,
-            musicH = musicH,
+            rowHeight = audioRowHeight,
+            musicH = audioRowHeight * displayedRowCount,
             joint = joint,
             geometry = ::geomNow,
-            scroll = { scroll },
+            scroll = ::visibleScroll,
         )
         // Tap either lane to move the playhead. In the audio lane a tap also selects the clip under the finger.
         if (p.clips.isNotEmpty()) Box(
-            Modifier.fillMaxWidth().height(TIMELINE_VIDEO_H).align(Alignment.TopCenter)
+            Modifier.fillMaxWidth().height(videoHeight).align(Alignment.TopCenter)
                 .pointerInput(p.id, p.clips) {
                     detectTapGestures { at ->
                         dropSelection = null
                         dropEditorClipId = null
                         resultNow()
                         val time = geomNow().msAt(at.x, scroll)
+                        selectCaptionVideo(geomNow().pieceAt(time))
                         selectShotNow(time)
                         if (auditionNow == null || !playingNow) seekNow(time, null)
                     }
                 }
-                .then(if (p.clips.none { it.file == Multicam.GROUP_FILE }) Modifier else Modifier.pointerInput(p.clips) {
-                    val master = p.multicamMaster ?: return@pointerInput
+                .then(if (showAngles || p.multicamGroups.isEmpty()) Modifier else Modifier.pointerInput(p.clips, p.audioClips) {
                     detectDragGesturesAfterLongPress(
                         onDragStart = { at ->
-                            if (master.contains(geomNow().msAt(at.x, scroll))) groupDrag = at.x
+                            val time = geomNow().msAt(at.x, scroll)
+                            draggedGroupId = p.multicamGroups.firstOrNull { p.masterFor(it)?.contains(time) == true }?.id
+                            if (draggedGroupId != null) groupDrag = at.x
                         },
                         onDragEnd = {
-                            groupDrag?.takeIf { zoomClock == null }?.let { vm.moveMulticamTo(geomNow().msAt(it, scroll)) }
+                            val id = draggedGroupId
+                            if (id != null && zoomClock == null) groupDrag?.let { vm.moveMulticamTo(id, geomNow().msAt(it, scroll)) }
                             groupDrag = null
+                            draggedGroupId = null
                         },
-                        onDragCancel = { groupDrag = null },
+                        onDragCancel = { groupDrag = null; draggedGroupId = null },
                         onDrag = { change, delta ->
                             if (zoomClock == null && groupDrag != null) {
                                 change.consume()
@@ -360,18 +548,42 @@ internal fun ProjectTimeline(
         if (audio.isNotEmpty()) {
             val haptic = LocalHapticFeedback.current
             Box(
-                Modifier.fillMaxWidth().height(TIMELINE_MUSIC_H).align(Alignment.BottomCenter)
-                    .pointerInput(p.id) {
+                Modifier.fillMaxWidth().height(musicHeight).align(Alignment.BottomCenter)
+                    .pointerInput(p.id, audioRowHeight, videoH) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             val geometry = geomNow()
-                            val rowCount = (audioNow.maxOfOrNull { it.row } ?: 0) + 1
-                            val row = (down.position.y / (size.height.toFloat() / rowCount)).toInt().coerceIn(0, rowCount - 1)
-                            val clip = audioNow.firstOrNull { item ->
+                            val overlap = overlapsNow.mapNotNull { item ->
+                                val control = overlapControl(item, audioNow, geometry, scroll, size.width.toFloat(), audioRowHeight, 11.dp.toPx())
+                                control?.let { item to (it - down.position).getDistance() }
+                            }.minByOrNull { it.second }?.takeIf { it.second <= 18.dp.toPx() }?.first
+                            if (overlap != null) {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (change.isConsumed || event.changes.count { it.pressed } > 1 ||
+                                        (change.position - down.position).getDistance() > viewConfiguration.touchSlop) break
+                                    if (!change.pressed) {
+                                        change.consume()
+                                        deselectCaption()
+                                        vm.removeAudioCrossfade(overlap)
+                                        break
+                                    }
+                                }
+                                return@awaitEachGesture
+                            }
+                            val row = (down.position.y / audioRowHeight).toInt().coerceIn(0, maxOf(0, rowCountNow - 1))
+                            val at = geometry.msAt(down.position.x, scroll)
+                            val withinRow = down.position.y - row * audioRowHeight
+                            val candidates = audioNow.filter { item ->
                                 item.row == row && down.position.x in
                                     geometry.x(item.clip.startMs, scroll)..geometry.x(item.clip.endMs, scroll)
-                            }?.clip
-                            if (clip != null && down.position.y - row * size.height.toFloat() / rowCount <= dropHead) {
+                            }
+                            val fade = candidates.firstNotNullOfOrNull { overlapAt(fadesNow[it.clip.id], at) }
+                            val clip = if (fade == null) candidates.lastOrNull()?.clip
+                                else if (withinRow < audioRowHeight / 2f) fade.left else fade.right
+                            val bandY = withinRow - if (clip == null) 0f else audioBandOffset(clip, at, fadesNow[clip.id], audioRowHeight)
+                            if (clip != null && bandY in 0f..dropHead) {
                                 val mark = clip.visibleDrops().minByOrNull {
                                     abs(geometry.rawX(clip.projectAt(it), scroll) - down.position.x)
                                 }?.takeIf { abs(geometry.rawX(clip.projectAt(it), scroll) - down.position.x) <= dropHit }
@@ -423,7 +635,7 @@ internal fun ProjectTimeline(
                             val left = clip?.let { geometry.x(it.startMs, scroll) } ?: 0f
                             val right = clip?.let { geometry.x(it.endMs, scroll) } ?: 0f
                             val handle = minOf(trimWidth, (right - left) / 3f)
-                            val linkedAudio = p.multicam != null && clip?.id == Multicam.MASTER_ID
+                            val linkedAudio = clip?.id?.let(MulticamGroup::isMaster) == true
                             val lockedAudio = linkedAudio && !showAngles
                             val edit = when {
                                 lockedAudio -> AudioEdit.MOVE
@@ -458,7 +670,8 @@ internal fun ProjectTimeline(
                                 tick(context)
                             }
                             if (clip == null) return@awaitEachGesture
-                            down.consume()
+                            val multicamHead = linkedAudio && edit == AudioEdit.START
+                            if (edit == AudioEdit.MOVE) down.consume()
                             vm.selectAudioClip(clip.id)
                             pendingAudio = clip
                             val startScroll = scroll
@@ -469,7 +682,7 @@ internal fun ProjectTimeline(
                                 periodsNow.getValue(it.id) * geometry.pxPerMs >= beatSpacing
                             } else emptyList()
                             val tolerance = if (canSnap) minOf(35L, (snapWidth / geometry.pxPerMs).toLong()) else 0L
-                            var moved = edit == AudioEdit.MOVE
+                            var moved = false
                             var saved = false
                             try {
                                 while (true) {
@@ -480,37 +693,58 @@ internal fun ProjectTimeline(
                                         val edited = pendingAudio ?: clip
                                         if (!moved) {
                                             seekNow(geometry.msAt(down.position.x, startScroll), clip.id)
-                                        }
-                                        else if (edited != clip) {
-                                            val action = if (edit == AudioEdit.MOVE) Phrase("Перемещён аудиоклип", "Moved audio clip")
-                                                else Phrase("Изменены границы аудиоклипа", "Trimmed audio clip")
-                                            vm.updateAudioClip(clip.id, action) {
+                                        } else if (edit == AudioEdit.MOVE) {
+                                            vm.moveProjectAudioClip(clip.id, edited.startMs, pendingRow ?: row)
+                                        } else if (edited != clip) {
+                                            vm.updateAudioClip(clip.id, Phrase("Изменены границы аудиоклипа", "Trimmed audio clip")) {
                                                 it.copy(startMs = edited.startMs, fromMs = edited.fromMs, toMs = edited.toMs)
+                                            }
+                                            if (multicamHead) {
+                                                val rebase = (edited.startMs - clip.startMs) * geometry.pxPerMs
+                                                scroll = (visibleScroll() - rebase).coerceAtLeast(0f)
                                             }
                                             saved = true
                                         }
                                         break
                                     }
-                                    change.consume()
                                     val dx = change.position.x - down.position.x + scroll - startScroll
-                                    if (!moved && abs(dx) < viewConfiguration.touchSlop) continue
+                                    val dy = change.position.y - down.position.y
+                                    if (!moved && edit != AudioEdit.MOVE && abs(dy) > maxOf(abs(dx), viewConfiguration.touchSlop)) break
+                                    if (!moved && edit == AudioEdit.MOVE) {
+                                        if (maxOf(abs(dx), abs(dy)) < viewConfiguration.touchSlop) continue
+                                        moved = true
+                                    }
+                                    if (edit == AudioEdit.MOVE) {
+                                        rowDragY = videoH + change.position.y - verticalScroll.value
+                                        pendingRow = rowAt(change.position.y)
+                                    }
+                                    val slop = if (multicamHead && dx < 0f) {
+                                        minOf(viewConfiguration.touchSlop, (down.position.x / 2f).coerceAtLeast(1f))
+                                    } else viewConfiguration.touchSlop
+                                    if (!moved && abs(dx) < slop) continue
+                                    change.consume()
                                     moved = true
-                                    val ms = (dx / geometry.pxPerMs.coerceAtLeast(0.0001f)).roundToLong()
-                                    val raw = editAudio(clip, edit, ms)
-                                    val snap = if (canSnap) {
+                                    val travel = if (edit == AudioEdit.MOVE && abs(dx) < viewConfiguration.touchSlop) 0f else dx
+                                    val ms = ((travel - headTravelPx) / geometry.pxPerMs.coerceAtLeast(0.0001f)).roundToLong()
+                                    val raw = if (multicamHead) previewMulticamHead(clip, ms) else editAudio(clip, edit, ms)
+                                    val snap = if (canSnap && travel != 0f) {
                                         snapAudioMove(raw, snapNeighbors, gripSource, tolerance)
                                             ?.takeIf { geometry.rawX(it.timeMs, scroll) in 0f..width }
                                     } else null
                                     pendingAudio = snap?.clip ?: raw
                                     pendingBeat = snap?.timeMs
-                                    if (edit == AudioEdit.END) {
-                                        trimPan = EndTrimPan(clip, down.position.x, startScroll, change.position.x)
+                                    if (edit == AudioEdit.END || multicamHead) {
+                                        trimPan = if (edit == AudioEdit.END || dx < 0f || headTravelPx > 0) {
+                                            AudioTrimPan(clip, edit, down.position.x, startScroll, change.position.x)
+                                        } else null
                                     }
                                     touchedAt = System.currentTimeMillis()
                                 }
                             } finally {
                                 pendingAudio = null
                                 pendingBeat = null
+                                pendingRow = null
+                                headTravelPx = 0f
                                 if (trimPan != null) {
                                     trimPan = null
                                     if (!saved) scroll = scroll.coerceAtMost(geomNow().maxScroll)
@@ -521,12 +755,20 @@ internal fun ProjectTimeline(
             )
         }
     }
-    val master = p.multicamMaster
-    if (showAngles && p.multicam != null && master != null) {
-        MulticamRows(vm, p.multicam, master, audition, ::geomNow, { scroll }, { zoomClock ?: drawMusicMs ?: clockMs },
+    if (captions.isNotEmpty()) {
+        androidx.compose.material3.TextButton(onCaptionTools) { androidx.compose.material3.Text(tr("Текст", "Text")) }
+        CaptionLane(captions, selectedCaption, verticalZoom, ::geomNow, ::visibleScroll, onCaptionTap, onMoveCaption,
+            Modifier.scrollable(scrollState, Orientation.Horizontal))
+    }
+    val group = p.multicamGroups.singleOrNull()
+    val master = group?.let(p::masterFor)
+    if (showAngles && group != null && master != null) {
+        MulticamRows(vm, group.montage, master, audition, ::geomNow, ::visibleScroll, { zoomClock ?: drawMusicMs ?: clockMs },
             onInspect = onInspect, onResult = onResult, onSeekResult = { seekNow(it, null) },
             onDraggingChange = { draggingAngle = it },
-            modifier = Modifier.then(pinch))
+            onCutawayLibrary = onCutawayLibrary, onEditCutaway = onEditCutaway,
+            rowScale = verticalZoom)
+    }
     }
     val selection = dropSelection
     val clip = audio.firstOrNull { it.clip.id == dropEditorClipId }?.clip
@@ -583,9 +825,14 @@ private fun Lane(
     frames: Map<String, ImageBitmap>,
     offline: Map<String, Boolean>,
     audio: List<AudioRow>,
+    overlaps: List<AudioOverlap>,
+    fadesByClip: Map<String, List<AudioOverlap>>,
     activeAudioId: String?,
+    lockMasterAudio: Boolean,
+    multicamNames: Map<String, String>,
     pendingAudio: () -> ProjectAudioClip?,
     pendingBeat: () -> Long?,
+    pendingRow: () -> Int?,
     dropSelection: () -> DropSelection?,
     draggedFrom: () -> DropSelection?,
     audioBeats: List<Long>,
@@ -594,7 +841,9 @@ private fun Lane(
     clockMs: Long,
     playhead: () -> Long,
     shotHighlight: MulticamHighlight?,
+    selectedVideo: Int?,
     videoH: Float,
+    rowHeight: Float,
     musicH: Float,
     joint: Float,
     geometry: () -> TimelineGeometry,
@@ -633,12 +882,12 @@ private fun Lane(
             val w = c.durationMs * g.pxPerMs
             if (w <= 0f || left + w < 0f || left > size.width) return@forEachIndexed
             val image = frames[frameKey(c)]
-            if (c.file == Multicam.GROUP_FILE) {
+            if (MulticamGroup.isCard(c.file)) {
                 drawRect(wave.copy(alpha = 0.20f), Offset(left, 0f), Size(w, videoH))
                 val x = left.coerceAtLeast(0f) + 5.dp.toPx()
                 val space = (minOf(size.width, left + w) - x).toInt()
                 if (space > 16.dp.toPx()) {
-                    val label = text.measure(multicamLabel, labelStyle, overflow = TextOverflow.Ellipsis,
+                    val label = text.measure(multicamNames[c.file].orEmpty().ifBlank { multicamLabel }, labelStyle, overflow = TextOverflow.Ellipsis,
                         maxLines = 1, constraints = Constraints(maxWidth = space))
                     drawText(label, topLeft = Offset(x, (videoH - label.size.height) / 2))
                 }
@@ -647,7 +896,7 @@ private fun Lane(
             // A piece whose file is out of reach is dimmed, as on its card: the frame is a stand-in, not the film.
             if (offline[c.file] == true) drawRect(offlineDim, Offset(left, 0f), Size(w, videoH))
             if (i > 0) drawRect(gap, Offset(left - joint / 2f, 0f), Size(joint, videoH))
-            if (i == playing) {
+            if (i == selectedVideo || i == playing && selectedVideo == null) {
                 drawRect(playingEdge, Offset(left, 0f), Size(w, videoH), style = Stroke(width = thin))
             }
         }
@@ -664,10 +913,12 @@ private fun Lane(
             }
         }
         val pending = pendingAudio()
-        val visibleAudio = if (pending == null) audio else audioRows(audio.map {
-            if (it.clip.id == pending.id) pending else it.clip
-        })
-        val rowHeight = musicH / ((visibleAudio.maxOfOrNull { it.row } ?: 0) + 1)
+        val visibleAudio = if (pending == null) audio else audio.map {
+            if (it.clip.id == pending.id) it.copy(clip = pending, row = pendingRow() ?: it.row) else it
+        }
+        pendingRow()?.let { target ->
+            drawRect(playingEdge.copy(alpha = 0.16f), Offset(0f, musicTop + target * rowHeight), Size(size.width, rowHeight))
+        }
         val labelHeight = 15.dp.toPx().takeIf { rowHeight >= 30.dp.toPx() } ?: 0f
         val beatSpacing = 8.dp.toPx()
         for (item in visibleAudio) {
@@ -689,10 +940,16 @@ private fun Lane(
                 val count = ((trackTo - trackFrom) * g.pxPerMs / 3f).toInt().coerceAtLeast(1)
                 val columns = TrackAudio.window(samples, trackFrom, trackTo, count)
                 val perMs = (trackTo - trackFrom).toDouble() / count
-                val waveHeight = rowHeight - labelHeight
-                val middle = top + labelHeight + waveHeight / 2
+                val fades = fadesByClip[clip.id]
                 for ((index, value) in columns.withIndex()) {
-                    val x = g.rawX(clip.projectAt((trackFrom + (index + 0.5) * perMs).roundToLong()), at)
+                    val time = clip.projectAt((trackFrom + (index + 0.5) * perMs).roundToLong())
+                    val x = g.rawX(time, at)
+                    val fade = overlapAt(fades, time)
+                    val incoming = fade?.right?.id == clip.id
+                    val bandTop = if (incoming) top + rowHeight / 2f else top + labelHeight
+                    val bandBottom = if (fade != null && !incoming) top + rowHeight / 2f else top + rowHeight
+                    val waveHeight = bandBottom - bandTop
+                    val middle = bandTop + waveHeight / 2f
                     val h = (value * (waveHeight / 2f - 1f)).coerceAtLeast(0.5f)
                     drawLine(clipColor, Offset(x, middle - h), Offset(x, middle + h), strokeWidth = 1.5f)
                 }
@@ -716,11 +973,12 @@ private fun Lane(
                     drawLine(tick, Offset(x, top + labelHeight), Offset(x, top + rowHeight), strokeWidth = 2f)
                 }
             }
-            if (active) {
-                val handle = minOf(thin * 3, bounds.width / 3f)
-                drawRect(playingEdge, Offset(left, top), bounds, style = Stroke(thin))
-                drawRect(playingEdge, Offset(left, top), Size(handle, rowHeight))
-                drawRect(playingEdge, Offset(right - handle, top), Size(handle, rowHeight))
+            if (active) drawRect(playingEdge, Offset(left, top), bounds, style = Stroke(thin))
+            if (active && !(lockMasterAudio && MulticamGroup.isMaster(clip.id))) {
+                val handle = minOf(12.dp.toPx(), bounds.width / 3f)
+                val handleColor = if (active) playingEdge else clipColor.copy(alpha = 0.75f)
+                drawRect(handleColor, Offset(left, top), Size(handle, rowHeight))
+                drawRect(handleColor, Offset(right - handle, top), Size(handle, rowHeight))
             }
         }
         if (pending == null && typicalBeat * g.pxPerMs >= beatSpacing) {
@@ -740,8 +998,22 @@ private fun Lane(
             val clip = item.clip
             val name = clip.source.name.substringBeforeLast('.')
             if (name.isBlank()) continue
-            val left = maxOf(0f, g.rawX(clip.startMs, at))
-            val right = minOf(size.width, g.rawX(clip.endMs, at))
+            var left = maxOf(0f, g.rawX(clip.startMs, at))
+            var right = minOf(size.width, g.rawX(clip.endMs, at))
+            // Adjacent headers meet halfway through the crossfade, above both waveforms.
+            for (fade in fadesByClip[clip.id].orEmpty()) {
+                val end = g.rawX(fade.end, at)
+                val split = (g.rawX(fade.start, at) + end) / 2f
+                if (fade.right.id == clip.id) {
+                    left = maxOf(left, split)
+                    continue
+                }
+                if (left < split) {
+                    right = minOf(right, split)
+                    break
+                }
+                if (left < end) left = end
+            }
             val available = (right - left - 2 * padding).toInt()
             val top = musicTop + item.row * rowHeight
             if (available < 20.dp.toPx() || labelHeight == 0f) continue
@@ -751,6 +1023,37 @@ private fun Lane(
                 drawRect(labelBackground, Offset(left, top), Size(right - left, labelHeight))
                 drawText(label, topLeft = Offset(left + padding, top + ((labelHeight - label.size.height) / 2).coerceAtLeast(0f)))
             }
+        }
+        if (pending == null) for (overlap in overlaps) {
+            val control = overlapControl(overlap, visibleAudio, g, at, size.width, rowHeight, 11.dp.toPx()) ?: continue
+            val center = control + Offset(0f, musicTop)
+            val left = maxOf(0f, g.rawX(overlap.start, at))
+            val right = minOf(size.width, g.rawX(overlap.end, at))
+            val radius = 11.dp.toPx()
+            val rise = minOf(10.dp.toPx(), rowHeight * 0.20f)
+            if (overlap.crossfade) {
+                val outgoing = Path()
+                val incoming = Path()
+                for (i in 0..24) {
+                    val x = left + (right - left) * i / 24f
+                    val angle = overlap.angle(g.msAt(x, at).toDouble())
+                    val yOut = center.y + rise * (1f - 2f * kotlin.math.cos(angle).toFloat())
+                    val yIn = center.y + rise * (1f - 2f * kotlin.math.sin(angle).toFloat())
+                    if (i == 0) {
+                        outgoing.moveTo(x, yOut)
+                        incoming.moveTo(x, yIn)
+                    } else {
+                        outgoing.lineTo(x, yOut)
+                        incoming.lineTo(x, yIn)
+                    }
+                }
+                drawPath(outgoing, Color(0xFFFFDA71), style = Stroke(2.dp.toPx()))
+                drawPath(incoming, Color(0xFF9CFFF3), style = Stroke(2.dp.toPx()))
+            }
+            drawCircle(Color(0xFFFFDA71), radius, center)
+            val ink = Color(0xFF263C50)
+            val d = 4.dp.toPx()
+            drawLine(ink, center - Offset(d, 0f), center + Offset(d, 0f), 1.5.dp.toPx())
         }
         val cursorX = g.x(playhead(), at)
         if (cursorX in -1f..(size.width + 1f)) {
@@ -766,7 +1069,8 @@ private fun Lane(
                 val shown = if (DropSelection(clip.id, drop) == draggedFrom()) selected?.sourceMs ?: drop else drop
                 val x = g.rawX(clip.projectAt(shown), at)
                 if (x !in 0f..size.width) continue
-                val center = Offset(x, top + minOf(rowHeight / 2, 7.dp.toPx()))
+                val center = Offset(x, top + minOf(rowHeight / 2, 7.dp.toPx()) +
+                    audioBandOffset(clip, clip.projectAt(shown), fadesByClip[clip.id], rowHeight))
                 if (drop == main) {
                     val radius = 5.dp.toPx()
                     val diamond = Path().apply {

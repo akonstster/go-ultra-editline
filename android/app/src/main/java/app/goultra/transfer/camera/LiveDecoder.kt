@@ -10,11 +10,13 @@ import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Hardware H.265 decoder for the camera preview stream, rendering straight into [surface].
+ * Hardware AVC/HEVC decoder for the camera preview stream, rendering straight into [surface].
  * Video packets: `01 00 00 20 [u64 LE timestamp µs]` + Annex B NAL units from byte 12.
- * The codec is configured at the first keyframe, with its VPS/SPS/PPS as csd-0: some decoders (Huawei Kirin)
+ * The codec is configured when the stream's parameter sets arrive: some decoders (Huawei Kirin)
  * output nothing when parameter sets only arrive in-band.
  * The first [DUMP_BYTES] of the stream are saved to [dumpFile] for offline analysis.
  */
@@ -27,7 +29,11 @@ class LiveDecoder(
 ) {
     private val queue = ArrayBlockingQueue<Pair<ByteArray, Long>>(90)
     @Volatile private var running = true
-    @Volatile private var csd: ByteArray? = null
+    @Volatile private var config: LiveCodecConfig? = null
+    @Volatile private var receivedStreamPacket = false
+    @Volatile private var receivedVideoPacket = false
+    private val firstFrame = CompletableDeferred<Unit>()
+    private val codecHeaders = LiveCodecHeaders()
     @Volatile var width = 1280
     @Volatile var height = 720
     private var dropped = 0
@@ -53,6 +59,7 @@ class LiveDecoder(
     /** Called with every stream packet (reader thread); non-video packets are ignored. */
     fun onPacket(p: ByteArray) {
         if (!running || p.size <= 12) return
+        if (!receivedStreamPacket) receivedStreamPacket = true
         dump?.let { out ->
             runCatching { out.write(le32(p.size)); out.write(p) } // whole packets, for offline analysis
             dumped += p.size + 4
@@ -63,30 +70,37 @@ class LiveDecoder(
             }
         }
         if (p[3].toInt() != 0x20) return // gyro / sync packets
+        if (!receivedVideoPacket) receivedVideoPacket = true
         val data = p.copyOfRange(12, p.size)
-        if (csd == null) {
-            val params = parameterSets(data) ?: return // wait for a keyframe with VPS/SPS/PPS
-            csd = params
-            log("трансляция: ключевой кадр, параметры ${params.size} Б: ${params.hex(24)}")
+        val nals = splitNals(data)
+        val first = nals.firstOrNull() ?: return
+        val stream = config ?: (codecHeaders.accept(data, nals) ?: return).also {
+            config = it
+            log("трансляция: получены параметры ${it.codec.name}, ${it.buffers.sumOf { buffer -> buffer.size }} Б")
         }
         // A frame comes as 3 slice packets; decoders (Huawei Kirin) want the whole access unit in one input
-        // buffer. A new frame starts at a parameter set or a slice with first_slice_segment_in_pic_flag = 1
+        // buffer. A new frame starts at a parameter set after a slice or at the first slice of the next picture
         // (timestamps can't be used: slices of one frame may differ by 1 ms). Timestamps are milliseconds.
-        if (startsPicture(data) && au.size() > 0) {
+        if (auHasSlice && stream.codec.startsPicture(data, first.first, first.second)) {
             if (!queue.offer(au.toByteArray() to auTs)) dropped++ // decoder too slow: drop rather than lag
             au.reset()
+            auHasSlice = false
         }
-        if (au.size() == 0) auTs = ((u32(p, 4).toLong() and 0xFFFFFFFFL) or (u32(p, 8).toLong() shl 32)) * 1000
+        if (!auHasSlice && nals.any { (start, _) -> stream.codec.isSlice(stream.codec.type(data[start])) }) {
+            auHasSlice = true
+            auTs = ((u32(p, 4).toLong() and 0xFFFFFFFFL) or (u32(p, 8).toLong() shl 32)) * 1000
+        }
         au.write(data)
     }
 
     private val au = java.io.ByteArrayOutputStream()
+    private var auHasSlice = false
     private var auTs = -1L
 
     private fun loop() {
-        while (running && csd == null) Thread.sleep(10)
-        val params = csd ?: return
-        val codec = synchronized(codecLock) { openCodec(params)?.also { codec = it } } ?: return
+        while (running && config == null) Thread.sleep(10)
+        val stream = config ?: return
+        val codec = synchronized(codecLock) { openCodec(stream)?.also { codec = it } } ?: return
         val info = MediaCodec.BufferInfo()
         var frames = 0
         var fed = 0
@@ -108,7 +122,10 @@ class LiveDecoder(
                     val out = synchronized(codecLock) { codec.dequeueOutputBuffer(info, 0) }
                     if (out >= 0) {
                         synchronized(codecLock) { codec.releaseOutputBuffer(out, true) }
-                        if (++frames == 1) log("трансляция: первый кадр на экране")
+                        if (++frames == 1) {
+                            log("трансляция: первый кадр на экране")
+                            firstFrame.complete(Unit)
+                        }
                     } else if (out == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val f = codec.outputFormat
                         // The visible area (crop) if the decoder reports one, else the full buffer.
@@ -135,17 +152,18 @@ class LiveDecoder(
         }
     }
 
-    /** Tries every HEVC decoder of the phone (hardware first) until one accepts the format. */
-    private fun openCodec(params: ByteArray): MediaCodec? {
+    /** Tries decoders for the detected format, hardware first. */
+    private fun openCodec(stream: LiveCodecConfig): MediaCodec? {
+        val mime = stream.codec.mime
         val names = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-            .filter { !it.isEncoder && it.supportedTypes.any { t -> t.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) } }
+            .filter { !it.isEncoder && it.supportedTypes.any { t -> t.equals(mime, true) } }
             .sortedBy { if (Build.VERSION.SDK_INT >= 29 && it.isSoftwareOnly) 1 else 0 }
             .map { it.name }
         for (name in names) {
             val codec = runCatching { MediaCodec.createByCodecName(name) }.getOrNull() ?: continue
             try {
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height)
-                format.setByteBuffer("csd-0", ByteBuffer.wrap(params))
+                val format = MediaFormat.createVideoFormat(mime, width, height)
+                stream.buffers.forEachIndexed { index, buffer -> format.setByteBuffer("csd-$index", ByteBuffer.wrap(buffer)) }
                 codec.configure(format, surface, null, 0)
                 codec.start()
                 log("декодер: $name, ${width}×$height")
@@ -155,42 +173,25 @@ class LiveDecoder(
                 runCatching { codec.release() }
             }
         }
-        log("ни один декодер H.265 не подошёл")
+        log("ни один декодер ${stream.codec.name} не подошёл")
         return null
     }
 
     fun release() {
         running = false
+        firstFrame.cancel()
         thread.join(1_000)
         runCatching { dump?.close() }
     }
 
+    suspend fun awaitFirstFrame(timeoutMs: Long): Boolean = withTimeoutOrNull(timeoutMs) { firstFrame.await() } != null
+
+    suspend fun awaitFirstFrame() = firstFrame.await()
+
+    fun startupStatus(): String = "пакеты=$receivedStreamPacket, видео=$receivedVideoPacket, кодек=${config?.codec ?: "не определён"}"
+
     private companion object {
         const val DUMP_BYTES = 5_000_000L
-
-        /** The packet's first NAL is a VPS/SPS/PPS/AUD, or a slice that begins a new picture. */
-        fun startsPicture(data: ByteArray): Boolean {
-            val (start, _) = splitNals(data).firstOrNull() ?: return false
-            val type = (data[start].toInt() shr 1) and 0x3F
-            return when {
-                type in 32..35 -> true
-                type < 32 && start + 2 < data.size -> data[start + 2].toInt() and 0x80 != 0
-                else -> false
-            }
-        }
-
-        /** VPS (32), SPS (33), PPS (34) NAL units of an Annex B access unit, with start codes; null if absent. */
-        fun parameterSets(data: ByteArray): ByteArray? {
-            val nals = splitNals(data)
-            val wanted = nals.filter { (start, end) -> end > start && (data[start].toInt() shr 1) and 0x3F in 32..34 }
-            if (wanted.none { (s, _) -> (data[s].toInt() shr 1) and 0x3F == 32 }) return null
-            val out = java.io.ByteArrayOutputStream()
-            for ((s, e) in wanted) {
-                out.write(byteArrayOf(0, 0, 0, 1))
-                out.write(data, s, e - s)
-            }
-            return out.toByteArray()
-        }
 
         /** [start, end) of every NAL payload (after its start code). */
         fun splitNals(data: ByteArray): List<Pair<Int, Int>> {
@@ -211,8 +212,9 @@ class LiveDecoder(
                 }
                 i++
             }
-            return starts.mapIndexed { n, (_, payload) ->
-                payload to (if (n + 1 < starts.size) starts[n + 1].first else data.size)
+            return starts.mapIndexedNotNull { n, (_, payload) ->
+                val end = if (n + 1 < starts.size) starts[n + 1].first else data.size
+                if (end > payload) payload to end else null
             }
         }
     }

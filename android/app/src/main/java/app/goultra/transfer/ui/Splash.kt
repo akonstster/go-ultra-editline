@@ -29,10 +29,12 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.goultra.transfer.R
 import kotlin.math.max
 import kotlin.math.min
 
@@ -40,9 +42,8 @@ private val LetterGrey = Color(0xFFD3D4D4)
 private val Ease = CubicBezierEasing(0.2f, 0f, 0.1f, 1f)
 
 /**
- * Cold-start splash: the camera flies in from the depth while the viewer drifts backwards between huge «insta360» and
- * «Cameras», which shrink into place beside it. Real perspective: an element at depth z is drawn scaled by 1/z and at
- * its position / z, so the letters start beside the eye (off-screen, giant) and settle at z = 1. Tap skips it.
+ * The camera flies in while the app name settles below it. An element at depth z is drawn at position / z and
+ * scaled by 1/z. Tap skips the animation.
  */
 @Composable
 fun Splash(onDone: () -> Unit) {
@@ -60,12 +61,9 @@ fun Splash(onDone: () -> Unit) {
     ) {
         val w = maxWidth
         val t = Ease.transform(progress.value)
-        val cameraSize = w * 0.30f
-        val letterSize = with(LocalDensity.current) { (w * 0.048f).toSp() }
-        // Final layout (offsets of element centres from the screen centre): letters level with the lens.
-        val lineY = -cameraSize * 0.18f
-        val goX = -w * 0.33f
-        val ultraX = w * 0.32f
+        val cameraSize = minOf(w * 0.30f, maxHeight * 0.38f)
+        val letterSize = with(LocalDensity.current) { (w * 0.062f).coerceAtMost(34.dp).toSp() }
+        val lineY = cameraSize * 0.72f
 
         // Letters: from z = 0.16 (right next to the eye) back to 1. Camera: from z = 3.5 (far away) to 1.
         val letterZ = lerp(0.16f, 1f, t)
@@ -73,8 +71,7 @@ fun Splash(onDone: () -> Unit) {
         val letterAlpha = min(1f, progress.value / 0.12f)
 
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            ProjectedLetters("insta360", goX, lineY, letterZ, letterAlpha, letterSize)
-            ProjectedLetters("Cameras", ultraX, lineY, letterZ, letterAlpha, letterSize)
+            ProjectedLetters(stringResource(R.string.app_name), lineY, letterZ, letterAlpha, letterSize)
             Box(
                 Modifier.size(cameraSize).graphicsLayer {
                     val s = 1f / cameraZ
@@ -94,7 +91,7 @@ fun Splash(onDone: () -> Unit) {
 }
 
 @Composable
-private fun ProjectedLetters(text: String, x: Dp, y: Dp, z: Float, alpha: Float, size: androidx.compose.ui.unit.TextUnit) {
+private fun ProjectedLetters(text: String, y: Dp, z: Float, alpha: Float, size: androidx.compose.ui.unit.TextUnit) {
     val density = LocalDensity.current
     Text(
         text,
@@ -106,9 +103,7 @@ private fun ProjectedLetters(text: String, x: Dp, y: Dp, z: Float, alpha: Float,
         modifier = Modifier.graphicsLayer {
             val s = 1f / z
             // The element sits at (x, y); its projection is at (x / z, y / z) and scaled by 1 / z.
-            val px = with(density) { x.toPx() }
             val py = with(density) { y.toPx() }
-            translationX = px / z
             translationY = py / z
             scaleX = s
             scaleY = s

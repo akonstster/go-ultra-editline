@@ -26,6 +26,8 @@ data class ProjectClip(
     /** 0…1, how much motion the clip has (measured in the background from the LRV frames; null until then). */
     val energy: Double? = null,
     val muteSource: Boolean = false,
+    val captionId: String? = null,
+    val framing: ClipFraming = ClipFraming(),
 ) {
     /** A marked short piece (the camera's marks or the user's edit), a piece of a long take, or a still. */
     enum class Role { TAKE, INSERT, STILL }
@@ -40,6 +42,8 @@ data class ProjectClip(
         atMs?.let { put("at", it) }
         if (role != Role.TAKE) put("role", role.name)
         energy?.let { put("energy", it) }
+        captionId?.let { put("captionId", it) }
+        if (framing != ClipFraming()) put("framing", framing.toJson())
     }
 
     companion object {
@@ -57,8 +61,26 @@ data class ProjectClip(
                 atMs = if (o.has("at")) o.optLong("at") else null,
                 role = runCatching { Role.valueOf(o.optString("role", Role.TAKE.name)) }.getOrDefault(Role.TAKE),
                 energy = if (o.has("energy")) o.optDouble("energy").takeIf { !it.isNaN() } else null,
+                captionId = o.optString("captionId").takeIf { it.isNotBlank() },
+                framing = ClipFraming.decode(o.optJSONObject("framing")),
             )
         }
+    }
+}
+
+internal object ProjectSolid {
+    private val namePattern = Regex("__solid_([0-9a-f]{6})_([0-9a-f-]{36})\\.png")
+
+    fun colour(file: String): Int? = namePattern.matchEntire(file)?.groupValues?.get(1)?.toIntOrNull(16)
+        ?.or(0xff000000.toInt())
+
+    fun clip(colour: Int, durationMs: Long, existing: ProjectClip? = null): ProjectClip {
+        require(durationMs > 0L)
+        val rgb = (colour and 0xffffff).toString(16).padStart(6, '0')
+        val id = existing?.let { namePattern.matchEntire(it.file)?.groupValues?.get(2) } ?: java.util.UUID.randomUUID().toString()
+        val file = "__solid_${rgb}_$id.png"
+        return (existing ?: ProjectClip(file, 0L, durationMs, role = ProjectClip.Role.STILL))
+            .copy(file = file, fromMs = 0L, toMs = durationMs)
     }
 }
 
@@ -89,6 +111,7 @@ data class ProjectMusic(
     val gridEdited: Boolean = false,
     val analysisMode: AudioAnalysisMode = AudioAnalysisMode.AUTO,
     val detectedMode: AudioAnalysisMode? = null,
+    val recordedAtMs: Long? = null,
 ) {
     fun addedDrop(atMs: Long): ProjectMusic {
         if (atMs !in 0 until lengthMs || atMs in drops) return this
@@ -134,6 +157,7 @@ data class ProjectMusic(
         if (gridEdited) put("gridEdited", true)
         if (analysisMode != AudioAnalysisMode.AUTO) put("analysisMode", analysisMode.name)
         detectedMode?.let { put("detectedMode", it.name) }
+        recordedAtMs?.let { put("recordedAt", it) }
     }
 
     companion object {
@@ -165,6 +189,7 @@ data class ProjectMusic(
                 analysisMode = AudioAnalysisMode.entries.firstOrNull { it.name == o.optString("analysisMode") }
                     ?: AudioAnalysisMode.AUTO,
                 detectedMode = AudioAnalysisMode.entries.firstOrNull { it.name == o.optString("detectedMode") },
+                recordedAtMs = o.optLong("recordedAt").takeIf { it > 0L },
             )
         }
     }
@@ -177,6 +202,9 @@ data class ProjectAudioClip(
     val fromMs: Long = 0L,
     val toMs: Long? = null,
     val volume: Double = 1.0,
+    val crossfades: Map<String, Boolean> = emptyMap(),
+    val voiceover: Boolean = false,
+    val lane: Int? = null,
 ) {
     val sourceEndMs: Long get() = toMs?.coerceAtMost(source.lengthMs) ?: source.lengthMs
     val durationMs: Long get() = (sourceEndMs - fromMs).coerceAtLeast(0L)
@@ -193,6 +221,9 @@ data class ProjectAudioClip(
         put("from", fromMs)
         toMs?.let { put("to", it) }
         put("volume", volume)
+        if (crossfades.isNotEmpty()) put("crossfades", JSONObject(crossfades))
+        if (voiceover) put("voiceover", true)
+        lane?.let { put("lane", it) }
     }
 
     companion object {
@@ -204,12 +235,35 @@ data class ProjectAudioClip(
                 id, source, o.optLong("start").coerceAtLeast(0L), from,
                 o.optLong("to").takeIf { it > from },
                 o.optDouble("volume", 1.0).takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 1.0,
+                o.optJSONObject("crossfades")?.let { values ->
+                    values.keys().asSequence().associateWith { values.optBoolean(it) }
+                }.orEmpty(),
+                o.optBoolean("voiceover"),
+                o.optInt("lane", -1).takeIf { it in 0..1000 },
             )
         }
     }
 }
 
 /** A project: a montage of pieces of the camera's files. Media never moves — only these references do. */
+data class MulticamGroup(
+    val id: String,
+    val name: String,
+    val montage: Multicam,
+    val scenario: Scenario = Scenario.CUSTOM,
+    val dynamics: Dynamics = Dynamics.EVEN,
+    val customMontage: Montage.Custom = Montage.Custom(),
+    val cutawayMode: CutawayMode = CutawayMode.ACCENTS,
+) {
+    val file: String get() = "${Multicam.GROUP_FILE}:$id"
+    val masterId: String get() = "${Multicam.MASTER_ID}:$id"
+
+    companion object {
+        fun isCard(file: String): Boolean = file == Multicam.GROUP_FILE || file.startsWith("${Multicam.GROUP_FILE}:")
+        fun isMaster(id: String): Boolean = id == Multicam.MASTER_ID || id.startsWith("${Multicam.MASTER_ID}:")
+    }
+}
+
 data class Project(
     val id: String,
     val name: String,
@@ -236,29 +290,62 @@ data class Project(
     /** How loud the video's own sound stays under the music, 0…1 (0 — music only, 1 — as recorded). */
     val videoVolume: Double = ProjectMusic.UNDER_MUSIC,
     val clickVolume: Double = 1.0,
-    val multicam: Multicam? = null,
+    val multicamGroups: List<MulticamGroup> = emptyList(),
+    val customMontage: Montage.Custom = Montage.Custom(),
+    val textCues: List<ProjectTextCue> = emptyList(),
+    val backgroundColour: Int = 0xff000000.toInt(),
+    val frame: ProjectFrame = ProjectFrame(),
 ) {
     val audioEndMs: Long get() = audioClips.maxOfOrNull { it.endMs } ?: 0L
-    val multicamMaster: ProjectAudioClip? get() = audioClips.firstOrNull { it.id == Multicam.MASTER_ID }
-    val multicamStartMs: Long get() = clips.takeWhile { it.file != Multicam.GROUP_FILE }.sumOf { it.durationMs }
 
-    fun renderedClips(audition: String? = null): List<ProjectClip> {
-        val group = multicam ?: return clips
-        val master = multicamMaster ?: return clips
-        val angles = if (audition == null) group.clips(fromMs = master.fromMs, untilMs = master.sourceEndMs)
-            .map { it.copy(muteSource = true) }
-        else group.audition(audition, master.fromMs, master.sourceEndMs)
-        return clips.flatMap { if (it.file == Multicam.GROUP_FILE) angles else listOf(it) }
+    fun group(id: String?): MulticamGroup? = multicamGroups.firstOrNull { it.id == id }
+    fun groupForCard(file: String): MulticamGroup? = multicamGroups.firstOrNull { it.file == file }
+    fun masterFor(group: MulticamGroup): ProjectAudioClip? = audioClips.firstOrNull { it.id == group.masterId }
+
+    fun renderedClips(audition: String? = null): List<ProjectClip> = clips.flatMap { card ->
+        val group = groupForCard(card.file) ?: return@flatMap listOf(card)
+        val master = masterFor(group) ?: return@flatMap listOf(card)
+        if (audition == null) group.montage.clips(fromMs = master.fromMs, untilMs = master.sourceEndMs)
+            .map { it.copy(muteSource = true, framing = card.framing) }
+        else group.montage.audition(audition, master.fromMs, master.sourceEndMs).map { it.copy(framing = card.framing) }
+    }
+
+    internal fun multicamEditingView(id: String): Project? {
+        val group = group(id) ?: return null
+        val master = masterFor(group) ?: return null
+        val card = clips.firstOrNull { it.file == group.file } ?: return null
+        return copy(clips = listOf(card), audioClips = listOf(master.copy(startMs = 0L)), multicamGroups = listOf(group),
+            scenario = group.scenario, dynamics = group.dynamics, customMontage = group.customMontage, previous = null)
+    }
+
+    fun withGroup(group: MulticamGroup, master: ProjectAudioClip? = null): Project {
+        val groups = if (group(group.id) == null) multicamGroups + group
+            else multicamGroups.map { if (it.id == group.id) group else it }
+        val audio = if (master == null) audioClips else audioClips.filterNot { it.id == group.masterId } + master
+        val cards = if (clips.any { it.file == group.file }) clips
+            else clips + ProjectClip(group.file, 0L, master?.durationMs ?: group.montage.durationMs)
+        val snapshot = previous.takeIf { cards == clips && (master == null || masterFor(group)?.durationMs == master.durationMs) }
+        return copy(clips = cards, audioClips = audio, multicamGroups = groups, previous = snapshot).withMulticamAudio()
     }
 
     fun withMulticamAudio(): Project {
-        if (multicam == null) return this
-        val master = multicamMaster ?: return this
-        val group = ProjectClip(Multicam.GROUP_FILE, 0L, master.durationMs)
-        val arranged = if (clips.any { it.file == Multicam.GROUP_FILE })
-            clips.map { if (it.file == Multicam.GROUP_FILE) group else it } else clips + group
-        val start = arranged.takeWhile { it.file != Multicam.GROUP_FILE }.sumOf { it.durationMs }
-        return copy(clips = arranged, audioClips = audioClips.map { if (it.id == master.id) it.copy(startMs = start) else it })
+        if (multicamGroups.isEmpty()) return this
+        val byFile = multicamGroups.associateBy { it.file }
+        val starts = mutableMapOf<String, Long>()
+        var at = 0L
+        val arranged = clips.map { clip ->
+            val group = byFile[clip.file]
+            val master = group?.let(::masterFor)
+            val next = if (master == null) clip else clip.copy(toMs = master.durationMs).also { starts[master.id] = at }
+            at += next.durationMs
+            next
+        }
+        val lengths = arranged.filter { it.file in byFile }.associate { it.file to it.durationMs }
+        return copy(clips = arranged, previous = previous?.map { clip ->
+            lengths[clip.file]?.let { clip.copy(toMs = it) } ?: clip
+        }, audioClips = audioClips.map { clip ->
+            starts[clip.id]?.let { clip.copy(startMs = it, lane = 0) } ?: clip
+        })
     }
     /** The cutaways: clips pinned to a moment of the base's own time ([ProjectClip.atMs]). */
     val covers: List<ProjectClip> get() = clips.filter { it.atMs != null }
@@ -271,11 +358,11 @@ data class Project(
      * hold the timeline then, and a base without clips is only a name.
      */
     fun without(clip: ProjectClip): Project {
-        if (clip.file == Multicam.GROUP_FILE) return copy(
-            clips = clips.filterNot { it.file == Multicam.GROUP_FILE },
-            audioClips = audioClips.filterNot { it.id == Multicam.MASTER_ID },
-            multicam = null,
-        )
+        groupForCard(clip.file)?.let { group ->
+            return copy(clips = clips.filterNot { it.file == group.file },
+                audioClips = audioClips.filterNot { it.id == group.masterId },
+                multicamGroups = multicamGroups.filterNot { it.id == group.id }, previous = null).withMulticamAudio()
+        }
         val left = clips.toMutableList().also { it.remove(clip) }
         // The removal is remembered: an edit of that file's pieces must not bring the clip back (see [resynced]).
         return copy(
@@ -305,7 +392,30 @@ data class Project(
      * original ranges that undo promises to bring back.
      */
     fun montageBase(): List<ProjectClip> =
-        if (previous != null && clips.isNotEmpty() && clips.all { it.auto }) previous else clips
+        if (previous != null && clips.isNotEmpty() && clips.all { it.auto || MulticamGroup.isCard(it.file) }) previous else clips
+
+    internal fun montageAroundGroups(track: Montage.Track, seed: Long): List<ProjectClip> = buildList {
+        val pending = mutableListOf<ProjectClip>()
+        var start = 0L
+        fun flush() {
+            if (pending.isEmpty()) return
+            val length = pending.sumOf { it.durationMs }
+            val result = Montage.montage(scenario, dynamics, pending.map { Montage.Source(it) },
+                track.copy(offsetMs = start, lengthMs = start + length), seed xor start, preserveDuration = true,
+                custom = customMontage)
+            addAll(if (result.usedMs == length) result.clips else pending)
+            pending.clear()
+            start += length
+        }
+        for (clip in clips) {
+            if (MulticamGroup.isCard(clip.file)) {
+                flush()
+                add(clip)
+                start += clip.durationMs
+            } else pending += clip
+        }
+        flush()
+    }
 
     /** «Отменить авто»: the pieces as they were before the last auto montage; one undo, as the plan says. */
     fun undoAutoMontage(): Project = previous?.let { copy(clips = it, previous = null) } ?: this
@@ -334,7 +444,13 @@ data class Project(
             if (mine.any { it.auto }) continue
             val wanted = pieces
                 .filterNot { piece -> next.hidden.any { it.file == name && it.fromMs == piece.startMs && it.toMs == (piece.endMs ?: piece.startMs) } }
-                .map { ProjectClip(name, it.startMs, it.endMs ?: it.startMs, auto = mine.first().auto, role = mine.first().role) }
+                .map { piece ->
+                    val end = piece.endMs ?: piece.startMs
+                    val prior = mine.filter { it.captionId != null && it.fromMs < end && it.toMs > piece.startMs }
+                        .maxByOrNull { minOf(it.toMs, end) - maxOf(it.fromMs, piece.startMs) }
+                    ProjectClip(name, piece.startMs, end, auto = mine.first().auto, role = mine.first().role,
+                        captionId = prior?.captionId, framing = prior?.framing ?: ClipFraming())
+                }
             if (mine == wanted) continue
             val at = next.clips.indexOfFirst { it.file == name }
             val left = next.clips.filter { it.file != name }.toMutableList()
@@ -363,7 +479,7 @@ data class Project(
      */
     fun staleClips(pieces: Map<String, List<Highlight>>): List<ProjectClip> = clips.filter { clip ->
         // A photo is a still, not a range of a file's pieces: it can never be «gone from the file».
-        if (clip.role == ProjectClip.Role.STILL || clip.file == Multicam.GROUP_FILE) return@filter false
+        if (clip.role == ProjectClip.Role.STILL || MulticamGroup.isCard(clip.file)) return@filter false
         pieces[clip.file]?.let { parts ->
             parts.none { part -> part.startMs <= clip.fromMs && clip.toMs <= (part.endMs ?: part.startMs) }
         } ?: false
@@ -371,7 +487,7 @@ data class Project(
 
     companion object {
         /** The JSON format the app writes: a field added later is simply absent in older files. */
-        const val VERSION = 3
+        const val VERSION = 4
 
         fun encode(p: Project): String = JSONObject().apply {
             put("version", VERSION)
@@ -380,10 +496,19 @@ data class Project(
             put("created", p.createdMs)
             if (p.scenario != Scenario.CUSTOM) put("scenario", p.scenario.name)
             if (p.dynamics != Dynamics.EVEN) put("dynamics", p.dynamics.name)
+            if (p.customMontage != Montage.Custom()) put("customMontage", customJson(p.customMontage))
             p.baseFile?.let { put("base", it) }
-            p.multicam?.let { put("multicam", it.toJson()) }
+            if (p.multicamGroups.isNotEmpty()) put("multicamGroups", JSONArray().apply {
+                p.multicamGroups.forEach { group -> put(JSONObject().put("id", group.id)
+                    .put("name", group.name).put("montage", group.montage.toJson())
+                    .put("scenario", group.scenario.name).put("dynamics", group.dynamics.name)
+                    .put("customMontage", customJson(group.customMontage)).put("cutawayMode", group.cutawayMode.name)) }
+            })
             put("clips", JSONArray().apply { p.clips.forEach { put(it.toJson()) } })
             put("audioClips", JSONArray().apply { p.audioClips.forEach { put(it.toJson()) } })
+            if (p.textCues.isNotEmpty()) put("text", JSONArray().apply { p.textCues.forEach { put(it.toJson()) } })
+            if (p.backgroundColour != 0xff000000.toInt()) put("backgroundColour", p.backgroundColour)
+            if (p.frame != ProjectFrame()) put("frame", p.frame.toJson())
             // The mix is the project's own, so it is written whether a track is picked or not.
             put("musicLevel", p.musicVolume)
             put("videoLevel", p.videoVolume)
@@ -404,25 +529,57 @@ data class Project(
                 createdMs = o.optLong("created", 0L),
                 scenario = enumOf(o.optString("scenario"), Scenario.CUSTOM),
                 dynamics = enumOf(o.optString("dynamics"), Dynamics.EVEN),
+                customMontage = readCustom(o.optJSONObject("customMontage")),
                 clips = clipsOf(o.optJSONArray("clips")),
                 baseFile = o.optString("base").takeIf { it.isNotEmpty() },
                 audioClips = audio?.let { a ->
                     (0 until a.length()).mapNotNull { a.optJSONObject(it)?.let(ProjectAudioClip::from) }
                 }.orEmpty(),
+                textCues = o.optJSONArray("text")?.let { a ->
+                    (0 until a.length()).mapNotNull { a.optJSONObject(it)?.let(ProjectTextCue::from) }
+                }.orEmpty(),
+                backgroundColour = o.optInt("backgroundColour", 0xff000000.toInt()) or 0xff000000.toInt(),
+                frame = ProjectFrame.decode(o.optJSONObject("frame")),
                 previous = o.optJSONArray("previous")?.let(::clipsOf),
                 hidden = clipsOf(o.optJSONArray("hidden")),
                 musicVolume = levelOf(o, "musicLevel") ?: 1.0,
                 videoVolume = levelOf(o, "videoLevel") ?: ProjectMusic.UNDER_MUSIC,
                 clickVolume = levelOf(o, "clickLevel") ?: 1.0,
-                multicam = o.optJSONObject("multicam")?.let(Multicam::from),
+                multicamGroups = o.optJSONArray("multicamGroups")?.let { groups ->
+                    (0 until groups.length()).mapNotNull { index ->
+                        val item = groups.optJSONObject(index) ?: return@mapNotNull null
+                        val key = item.optString("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                        val montage = item.optJSONObject("montage")?.let(Multicam::from) ?: return@mapNotNull null
+                        MulticamGroup(key, item.optString("name"), montage,
+                            enumOf(item.optString("scenario"), Scenario.CUSTOM), enumOf(item.optString("dynamics"), Dynamics.EVEN),
+                            readCustom(item.optJSONObject("customMontage")),
+                            enumOf(item.optString("cutawayMode"), CutawayMode.ACCENTS))
+                    }.distinctBy { it.id }
+                }.orEmpty(),
             )
-            // Alpha19/20 stored the generated angles as the entire video timeline.
-            if (decoded.multicam != null && decoded.multicamMaster != null &&
-                decoded.clips.none { it.file == Multicam.GROUP_FILE }
-            ) return decoded.copy(clips = emptyList(), videoVolume = if (decoded.videoVolume == 0.0)
-                ProjectMusic.UNDER_MUSIC else decoded.videoVolume).withMulticamAudio()
+            val legacy = o.optJSONObject("multicam")?.let(Multicam::from)
+            val oldMaster = decoded.audioClips.firstOrNull { it.id == Multicam.MASTER_ID }
+            if (decoded.multicamGroups.isEmpty() && legacy != null && oldMaster != null) {
+                val group = MulticamGroup("legacy", "", legacy, decoded.scenario, decoded.dynamics)
+                val hasCard = decoded.clips.any { it.file == Multicam.GROUP_FILE }
+                val clips = if (hasCard) decoded.clips.map { if (it.file == Multicam.GROUP_FILE) it.copy(file = group.file) else it }
+                    else listOf(ProjectClip(group.file, 0L, oldMaster.durationMs))
+                return decoded.copy(clips = clips,
+                    audioClips = decoded.audioClips.map { if (it.id == oldMaster.id) it.copy(id = group.masterId) else
+                        it.copy(crossfades = it.crossfades.mapKeys { (id, _) -> if (id == oldMaster.id) group.masterId else id }) },
+                    multicamGroups = listOf(group), previous = null,
+                    videoVolume = if (!hasCard && decoded.videoVolume == 0.0) ProjectMusic.UNDER_MUSIC
+                        else decoded.videoVolume).withMulticamAudio()
+            }
             return decoded.withMulticamAudio()
         }
+
+        private fun customJson(custom: Montage.Custom) = JSONObject().put("shotMs", custom.shotMs)
+            .put("snapToBeat", custom.snapToBeat).put("alternateOften", custom.alternateOften)
+
+        private fun readCustom(o: JSONObject?) = if (o == null) Montage.Custom() else Montage.Custom(
+            o.optLong("shotMs").coerceIn(0L, 10_000L), o.optBoolean("snapToBeat", true), o.optBoolean("alternateOften", true),
+        )
 
         /** A 0…1 level under [key], or null when it is absent or broken (0 is a real level, so it must survive). */
         private fun levelOf(o: JSONObject?, key: String): Double? {

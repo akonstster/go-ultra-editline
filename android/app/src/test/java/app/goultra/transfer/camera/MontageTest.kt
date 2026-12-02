@@ -11,6 +11,17 @@ import org.junit.Test
  * a moving tempo keeps its actual beats, and a rerun with the same seed is the same film. No decoder, no phone.
  */
 class MontageTest {
+    @Test
+    fun `fixed length cuts at offset drops only with musical timing`() {
+        val track = Montage.Track(beats = listOf(3_900L, 7_000L), offsetMs = 1_000L,
+            drops = listOf(5_600L), activeDropMs = 8_400L)
+        val options = Montage.Custom(shotMs = 3_000L)
+        fun starts(custom: Montage.Custom) = Montage.slots(Scenario.CUSTOM, Dynamics.EVEN, track, 10_000L,
+            custom = custom).map { it.startMs }
+        assertTrue(listOf(4_600L, 7_400L).all { it in starts(options) })
+        assertEquals(listOf(0L, 3_000L, 6_000L, 9_000L), starts(options.copy(snapToBeat = false)))
+    }
+
     private fun src(
         file: String,
         from: Long = 0L,
@@ -342,6 +353,22 @@ class MontageTest {
         )
         assertEquals(10_000L, result.usedMs)
         assertEquals(1, result.clips.size)
+        assertTrue(result.unchanged)
+    }
+
+    @Test
+    fun `adjacent ranges of one video keep their different framing after auto montage`() {
+        val opening = ClipFraming(FrameFit.FILL, y = -0.75f)
+        val ending = ClipFraming(FrameFit.FIT)
+        val first = ProjectClip("a.mp4", 0L, 3_000L, framing = opening)
+        val second = ProjectClip("a.mp4", 3_000L, 6_000L, framing = ending)
+        val sources = listOf(Montage.Source(first), Montage.Source(second))
+        val result = (0L..15L).asSequence().map { seed ->
+            Montage.montage(Scenario.CUSTOM, Dynamics.EVEN, sources, Montage.Track(), seed,
+                custom = Montage.Custom(shotMs = 3_000L, snapToBeat = false))
+        }.first { it.clips.first().fromMs == first.fromMs }
+        assertEquals(listOf(0L, 3_000L), result.clips.map { it.fromMs })
+        assertEquals(listOf(opening, ending), result.clips.map { it.framing })
         assertTrue(result.unchanged)
     }
 

@@ -13,6 +13,134 @@ import org.junit.Test
 
 class MulticamTest {
     @Test
+    fun `a manual replacement preserves its exact range and leaves the tail open for auto cuts`() {
+        val group = Multicam("front", 9_882L, listOf(
+            MulticamTake("front", 1, 9_882L, 0), MulticamTake("side", 2, 9_882L, 0),
+        ))
+        val manual = checkNotNull(group.replaceShot(2_914L, 3_649L, 2))
+        assertEquals(setOf(2_914L), manual.manualCuts)
+        assertEquals(listOf(2_914L until 3_649L), manual.lockedShots)
+        val reopened = checkNotNull(Multicam.from(manual.toJson()))
+        assertEquals(manual, reopened)
+        val slots = Montage.slots(Scenario.CUSTOM, Dynamics.EVEN, Montage.Track(), 9_882L,
+            custom = Montage.Custom(shotMs = 1_000L, snapToBeat = false))
+        val rebuilt = reopened.autoSwitch(slots)
+        assertEquals(listOf(Multicam.Shot(2_914L, 3_649L, "side", 2)),
+            rebuilt.shots(0, 9_882L).filter { it.start == 2_914L })
+        assertTrue(rebuilt.shots(3_649L, 9_882L).size > 3)
+        assertEquals(9_882L, rebuilt.audition("front").single().durationMs)
+        assertEquals(rebuilt, rebuilt.autoSwitch(slots))
+    }
+
+    @Test
+    fun `legacy manual returns survive as switch points without freezing the rest of the group`() {
+        val group = Multicam("front", 9_882L, listOf(
+            MulticamTake("front", 1, 9_882L, 0), MulticamTake("side", 2, 9_882L, 0),
+        ), switches = mapOf(2_914L to 2, 3_649L to 1), manualCuts = setOf(2_914L, 3_649L))
+        val reopened = checkNotNull(Multicam.from(group.toJson()))
+        val slots = Montage.slots(Scenario.CUSTOM, Dynamics.EVEN, Montage.Track(), 9_882L,
+            custom = Montage.Custom(shotMs = 1_000L, snapToBeat = false))
+        val rebuilt = reopened.autoSwitch(slots)
+        assertEquals(2, rebuilt.switches[2_914L])
+        assertEquals(1, rebuilt.switches[3_649L])
+        assertEquals(2, rebuilt.switches[4_000L])
+        assertTrue(rebuilt.shots(3_649L, 9_882L).size > 3)
+    }
+
+    @Test
+    fun `rolling either cutaway edge keeps source time under the remaining footage`() {
+        val insert = MulticamCutaway("extra", 3_000, 1_000, 2_000)
+        val group = Multicam("ref", 9_000, listOf(
+            MulticamTake("ref", 1, 9_000, startMs = 0),
+            MulticamTake("extra", 1, 4_000, cutaway = true),
+        ), cutaways = listOf(insert))
+        val shots = group.shots(0, 9_000)
+        assertTrue(group.isCutBoundary(shots[0], shots[1]))
+        assertTrue(group.isCutBoundary(shots[1], shots[2]))
+        val earlier = checkNotNull(group.roll(shots[0], shots[1], 2_500))
+        assertEquals(insert.copy(atMs = 2_500, fromMs = 500, lengthMs = 2_500, manual = true), earlier.cutaways.single())
+        val longer = checkNotNull(group.roll(shots[1], shots[2], 5_500))
+        assertEquals(insert.copy(lengthMs = 2_500, manual = true), longer.cutaways.single())
+        val shorter = checkNotNull(group.roll(shots[1], shots[2], 4_500))
+        assertEquals(listOf(0L, 3_000L, 4_500L), shorter.shots(0, 9_000).map { it.start })
+        assertNull(group.roll(shots[0], shots[1], 1_999))
+        assertNull(group.roll(shots[1], shots[2], 6_001))
+    }
+
+    @Test
+    fun `manual cutaways reuse an original and replace only overlapping automatic footage`() {
+        val source = MulticamTake("extra", 3, 10_000, cutaway = true)
+        val initial = Multicam("ref", 12_000, listOf(source),
+            cutaways = listOf(MulticamCutaway(source.file, 1_000, 2_000, 7_000)))
+        val placed = checkNotNull(initial.placeCutaway(source.id, 3_000, 12_000, 400L until 1_400L))
+        assertEquals(listOf(
+            MulticamCutaway(source.file, 1_000, 2_000, 2_000),
+            MulticamCutaway(source.file, 3_000, 400, 1_000, manual = true),
+            MulticamCutaway(source.file, 4_000, 5_000, 4_000),
+        ), placed.cutaways)
+        val repeated = checkNotNull(placed.placeCutaway(source.id, 5_000, 12_000, 400L until 1_400L))
+        assertEquals(listOf(3_000L, 5_000L), repeated.cutaways.filter { it.manual }.map { it.atMs })
+        assertNull(repeated.placeCutaway(source.id, 3_500, 12_000))
+        val edited = checkNotNull(repeated.trimCutaway(repeated.cutaways.first { it.manual }, 1_200L until 3_200L, 0, 12_000))
+        assertEquals(2_000L, edited.cutaways.first { it.manual }.lengthMs)
+        val rebuilt = edited.autoSwitch(listOf(Montage.Slot(0, 12_000, 0.5f)))
+        assertEquals(edited.cutaways.filter { it.manual }, rebuilt.cutaways.filter { it.manual })
+    }
+
+    @Test
+    fun `automatic cutaways stop at detected source boundaries and keep them on reload`() {
+        val source = MulticamTake("extra", 2, 8_000, cutaway = true, sceneCutsMs = listOf(2_500L, 6_000L))
+        val group = Multicam("ref", 8_000, listOf(source))
+        val result = group.autoSwitch(listOf(Montage.Slot(0, 8_000, 0.5f)), cutawayMode = CutawayMode.FILL_GAPS)
+        assertEquals(listOf(2_500L, 3_000L, 2_000L), result.cutaways.map { it.lengthMs })
+        assertEquals(500L, result.unfilledVideoMs(0, 8_000, manualOnly = false))
+        assertEquals(result, Multicam.from(result.toJson()))
+    }
+
+    @Test
+    fun `accents wait for the opening camera and prioritise a nearby drop`() {
+        val camera = MulticamTake("angle", 1, 21_000, startMs = 3_000)
+        val cutaways = listOf(MulticamTake("crowd", 3, 10_000, cutaway = true),
+            MulticamTake("hands", 4, 10_000, cutaway = true))
+        val group = Multicam("music", 24_000, listOf(camera) + cutaways)
+        val slots = (0L until 24_000L step 4_000L).map { Montage.Slot(it, it + 4_000L, 0.5f) }
+        val result = group.autoSwitch(slots, drops = setOf(8_000L))
+        assertEquals(listOf(8_000L, 16_000L), result.cutaways.map { it.atMs })
+        assertEquals(listOf("crowd", "hands"), result.cutaways.map { it.file })
+        assertTrue(result.cutaways.all { it.lengthMs == 3_000L })
+        assertEquals(3_000L, result.unfilledVideoMs(0, 24_000, manualOnly = false))
+    }
+
+    @Test
+    fun `gap filling rotates sources and manual mode keeps only placed inserts`() {
+        val camera = MulticamTake("angle", 1, 4_000, startMs = 8_000)
+        val sources = listOf(MulticamTake("crowd", 3, 8_000, cutaway = true),
+            MulticamTake("hands", 4, 8_000, cutaway = true))
+        val manual = MulticamCutaway("crowd", 7_000, 7_000, 1_000, manual = true)
+        val group = Multicam("music", 12_000, listOf(camera) + sources, cutaways = listOf(manual))
+        val slots = listOf(Montage.Slot(0, 12_000, 0.5f))
+        val filled = group.autoSwitch(slots, cutawayMode = CutawayMode.FILL_GAPS)
+        assertEquals(listOf("crowd", "hands", "crowd", "crowd"), filled.cutaways.map { it.file })
+        assertEquals(listOf(3_000L, 3_000L, 1_000L, 1_000L), filled.cutaways.map { it.lengthMs })
+        assertEquals(7_000L, filled.unfilledVideoMs(0, 12_000, manualOnly = true))
+        assertEquals(0L, filled.unfilledVideoMs(0, 12_000, manualOnly = false))
+        assertEquals(listOf(manual), filled.autoSwitch(slots, cutawayMode = CutawayMode.MANUAL).cutaways)
+        val card = MulticamGroup("one", "Concert", filled, cutawayMode = CutawayMode.FILL_GAPS)
+        val project = Project("p", "Concert", multicamGroups = listOf(card))
+        assertEquals(CutawayMode.FILL_GAPS, Project.decode(Project.encode(project))?.group("one")?.cutawayMode)
+        assertEquals(CutawayMode.ACCENTS, MulticamGroup("two", "Encore", filled).cutawayMode)
+    }
+
+    @Test
+    fun `scene detection keeps a sustained image change and ignores a single flash`() {
+        fun frame(at: Long, rgb: Int) = CutawayScenes.frame(at,
+            IntArray(CutawayScenes.WIDTH * CutawayScenes.HEIGHT) { rgb })
+        val colours = listOf(0x003080, 0x003080, 0xffffff, 0x003080, 0x003080, 0xa64020, 0xa64020, 0xa64020)
+        val frames = colours.mapIndexed { i, rgb -> frame(i * 350L, rgb) }
+        assertEquals(listOf(1_750L), CutawayScenes.boundaries(frames, 2_800L).map { it.second.atMs })
+    }
+
+    @Test
     fun `stopped cameras leave real gaps and a switch uses the aligned source time`() {
         val group = Multicam("voice.wav", 12_000, listOf(
             MulticamTake("main.mp4", 1, 5_000, -1_000),
@@ -24,7 +152,7 @@ class MulticamTest {
         assertEquals(listOf(3_000L, 2_000L, 3_000L, 3_000L, 1_000L), clips.map { it.durationMs })
         assertEquals(1_000L, clips[0].fromMs)
         assertEquals(1_000L, clips[1].fromMs)
-        val project = Project("id", "Concert", clips = clips, multicam = group)
+        val project = Project("id", "Concert", clips = clips, multicamGroups = listOf(MulticamGroup("one", "Concert", group)))
         assertEquals(project, Project.decode(Project.encode(project)))
     }
 
@@ -39,6 +167,50 @@ class MulticamTest {
             Montage.Slot(5000, 8000, .5f)))
         assertEquals(mapOf(0L to 1, 2000L to 2, 5000L to 1, 5500L to 2), result.switches)
         assertFalse(result.clips().any { it.file == "c" })
+    }
+
+    @Test
+    fun `one montage slot switches to a second angle within its useful overlap`() {
+        val group = Multicam("a", 9_000L, listOf(
+            MulticamTake("a", 1, 9_000L, 0L), MulticamTake("b", 2, 2_500L, 3_000L),
+        ))
+        val slots = listOf(Montage.Slot(0L, 9_000L, 0.5f))
+        assertEquals(listOf("a", "b", "a"), group.autoSwitch(slots).shots(0L, 9_000L).map { it.file })
+        assertEquals(listOf("a"), group.copy(takes = group.takes.take(1)).autoSwitch(slots)
+            .shots(0L, 9_000L).map { it.file })
+    }
+
+    @Test
+    fun `a cut in the last shot can switch to an angle that ends before it`() {
+        val group = Multicam("a", 9_000L, listOf(
+            MulticamTake("a", 1, 9_000L, 0L), MulticamTake("b", 2, 2_500L, 3_000L),
+        ))
+        val shot = group.shots(0L, 9_000L).single()
+        assertEquals(2 to 5_500L, group.cutAt(shot, 4_000L))
+        assertNull(group.cutAt(shot, 9_000L))
+        val cut = checkNotNull(group.replaceShot(4_000L, 5_500L, 2))
+        assertEquals(listOf("a", "b", "a"), cut.shots(0L, 9_000L).map { it.file })
+    }
+
+    @Test
+    fun `cutaway at playhead uses group time even when its trimmed master starts later in the project`() {
+        val cutaway = MulticamTake("short.mp4", 2, 270L, cutaway = true)
+        val group = Multicam("ref", 8_000L, listOf(cutaway))
+        val master = ProjectAudioClip("master", ProjectMusic("ref", lengthMs = 8_000L),
+            startMs = 25_000L, fromMs = 1_500L, toMs = 7_000L)
+        val placed = checkNotNull(group.placeCutaway(cutaway.id, 400L, master))
+        assertEquals(MulticamCutaway(cutaway.file, 1_900L, 0L, 270L, manual = true), placed.cutaways.single())
+        assertNull(group.placeCutaway(cutaway.id, master.durationMs, master))
+    }
+
+    @Test
+    fun `custom montage uses seconds and can prefer nearby beats`() {
+        val track = Montage.Track(beats = listOf(1_850L, 4_050L, 6_050L))
+        val custom = Montage.Custom(shotMs = 2_000L, snapToBeat = false)
+        fun starts(options: Montage.Custom) = Montage.slots(Scenario.CUSTOM, Dynamics.EVEN, track, 8_000L,
+            custom = options).map { it.startMs }
+        assertEquals(listOf(0L, 2_000L, 4_000L, 6_000L), starts(custom))
+        assertEquals(listOf(0L, 1_850L, 4_050L, 6_050L), starts(custom.copy(snapToBeat = true)))
     }
 
     @Test
@@ -330,7 +502,8 @@ class MulticamTest {
         val second = MulticamTake("close.mov", 2, 12_000, 0)
         val unplaced = MulticamTake("crowd.mov", 3, 3_200)
         val group = Multicam(main.file, 12_000, listOf(main, second, unplaced),
-            switches = mapOf(3_000L to 2, 6_000L to 1), manualCuts = setOf(3_000L))
+            switches = mapOf(3_000L to 2, 6_000L to 1), manualCuts = setOf(3_000L),
+            lockedShots = listOf(3_000L until 6_000L))
         val ready = checkNotNull(group.keepCutaway(unplaced.id))
         val cutaway = ready.takes.single { it.file == unplaced.file }
         assertTrue(cutaway.cutaway)
@@ -476,7 +649,8 @@ class MulticamTest {
         val main = MulticamTake("main", 1, 8_000, 0)
         val cutaway = MulticamTake("crowd", 2, 2_000, cutaway = true)
         val group = Multicam("music", 10_000, listOf(main, cutaway))
-        val result = group.autoSwitch((0L until 10_000L step 2_000L).map { Montage.Slot(it, it + 2_000L, 0.5f) })
+        val result = group.autoSwitch((0L until 10_000L step 2_000L).map { Montage.Slot(it, it + 2_000L, 0.5f) },
+            cutawayMode = CutawayMode.FILL_GAPS)
         assertEquals(MulticamCutaway("crowd", 8_000, 0, 2_000), result.cutaways.single())
         assertTrue(result.clips().none { it.file == Multicam.GAP_FILE })
     }
@@ -506,13 +680,21 @@ class MulticamTest {
         val group = Multicam("reference", 12_000, listOf(MulticamTake("angle.mp4", 1, 12_000, 0)))
         val intro = ProjectClip("intro.mp4", 0, 2_000)
         val outro = ProjectClip("outro.mp4", 0, 1_000)
-        val master = ProjectAudioClip(Multicam.MASTER_ID, ProjectMusic("ref", lengthMs = 12_000), fromMs = 2_500, toMs = 8_000)
-        val project = Project("test", "Concert", clips = listOf(intro, ProjectClip(Multicam.GROUP_FILE, 0, 1), outro),
-            audioClips = listOf(master), multicam = group).withMulticamAudio()
-        assertEquals(2_000L, project.multicamMaster?.startMs)
+        val entry = MulticamGroup("one", "Concert", group)
+        val master = ProjectAudioClip(entry.masterId, ProjectMusic("ref", lengthMs = 12_000), lane = 0, fromMs = 2_500, toMs = 8_000)
+        val bed = ProjectAudioClip("bed", ProjectMusic("bed", lengthMs = 16_000), startMs = 1_000)
+        val project = Project("test", "Concert", clips = listOf(intro, ProjectClip(entry.file, 0, 1), outro),
+            audioClips = listOf(master, bed), multicamGroups = listOf(entry)).withMulticamAudio()
+        assertEquals(2_000L, project.masterFor(entry)?.startMs)
         assertEquals(listOf(intro, ProjectClip("angle.mp4", 2500, 8000, muteSource = true), outro), project.renderedClips())
+        val editing = checkNotNull(project.multicamEditingView(entry.id))
+        assertEquals(5_500L, editing.audioEndMs)
+        assertEquals(listOf(master.copy(startMs = 0L)), editing.audioClips)
+        assertEquals(2_500L, editing.masterFor(entry)?.sourceAt(0L))
+        assertEquals(listOf(ProjectClip("angle.mp4", 2500, 8000, muteSource = true)), editing.renderedClips())
+        assertEquals(listOf(ProjectClip("angle.mp4", 2500, 8000)), editing.renderedClips("angle.mp4"))
         val moved = project.movedSequence(1, 2).withMulticamAudio()
-        assertEquals(3_000L, moved.multicamMaster?.startMs)
+        assertEquals(3_000L, moved.masterFor(entry)?.startMs)
         assertEquals(5_500L, moved.clips.last().durationMs)
         assertEquals(moved, Project.decode(Project.encode(moved)))
     }
@@ -534,15 +716,69 @@ class MulticamTest {
     }
 
     @Test
+    fun `two groups keep their own audio and stay anchored through root montage`() {
+        fun group(id: String, length: Long) = MulticamGroup(id, "Group $id", Multicam("$id.wav", length,
+            listOf(MulticamTake("$id.mp4", 1, length, 0L))))
+        fun groupAudio(group: MulticamGroup) = ProjectAudioClip(group.masterId,
+            ProjectMusic(group.montage.referenceFile, lengthMs = group.montage.referenceLengthMs))
+        val first = group("one", 5_000)
+        val second = group("two", 7_000)
+        val intro = ProjectClip("intro.mp4", 0, 8_000)
+        val middle = ProjectClip("middle.mp4", 100, 9_100)
+        val outro = ProjectClip("outro.mp4", 2_000, 8_000)
+        val project = Project("project", "Concert", clips = listOf(intro))
+            .withGroup(first, groupAudio(first)).let { it.copy(clips = it.clips + middle) }
+            .withGroup(second, groupAudio(second)).let { it.copy(clips = it.clips + outro) }
+        val rebuilt = project.autoMontaged(project.montageAroundGroups(Montage.Track(), seed = 11)).withMulticamAudio()
+
+        assertEquals(project.multicamGroups, rebuilt.multicamGroups)
+        assertEquals(8_000L, rebuilt.masterFor(first)?.startMs)
+        assertEquals(22_000L, rebuilt.masterFor(second)?.startMs)
+        assertEquals(7_000L, rebuilt.multicamEditingView(second.id)?.audioEndMs)
+        val renamed = rebuilt.withGroup(second.copy(name = "Second act"))
+        assertEquals(renamed, Project.decode(Project.encode(renamed)))
+        val removed = renamed.without(renamed.clips.first { it.file == first.file })
+        assertEquals(listOf(second.id), removed.multicamGroups.map { it.id })
+        assertEquals(listOf(second.masterId), removed.audioClips.map { it.id })
+    }
+
+    @Test
+    fun `removed sources leave a group and changing an angle preserves an aligned shot`() {
+        val a = MulticamTake("a", 1, 4_000L, 0L)
+        val b = MulticamTake("b", 2, 4_000L, 0L)
+        val group = Multicam("ref", 4_000L, listOf(a, b), mapOf(0L to 2), setOf(0L))
+        val reassigned = group.withMembers(listOf(a, b.copy(camera = 3, startMs = null)))
+        assertEquals(mapOf(0L to 3), reassigned.switches)
+        assertEquals("b", reassigned.clips().single().file)
+        val removed = reassigned.withMembers(listOf(a))
+        assertEquals(listOf(a), removed.takes)
+        assertEquals("a", removed.clips().single().file)
+        assertTrue(removed.manualCuts.isEmpty())
+    }
+
+    @Test
+    fun `moving a manual insert from the end leaves earlier source and the rest of its slot free`() {
+        val angle = MulticamTake("a", 1, 2_000L, 0L)
+        val insert = MulticamTake("crowd", 2, 8_000L, cutaway = true)
+        val pin = MulticamCutaway("crowd", 3_000L, 7_000L, 1_000L, manual = true)
+        val rebuilt = Multicam("a", 6_000L, listOf(angle, insert), cutaways = listOf(pin))
+            .autoSwitch(listOf(Montage.Slot(0, 6_000L, 0.5f)), cutawayMode = CutawayMode.FILL_GAPS)
+        assertEquals(listOf(2_000L, 3_000L, 4_000L), rebuilt.cutaways.map { it.atMs })
+        assertEquals(listOf(0L, 7_000L, 1_000L), rebuilt.cutaways.map { it.fromMs })
+        assertEquals(pin, rebuilt.cutaways[1])
+    }
+
+    @Test
     fun `a flattened alpha20 group loads as one clip while keeping its edits`() {
         val group = Multicam("ref", 7000, listOf(
             MulticamTake("a", 1, 7000, 0), MulticamTake("b", 2, 7000, 0),
         ), switches = mapOf(4000L to 2), manualCuts = setOf(4000L))
         val master = ProjectAudioClip(Multicam.MASTER_ID, ProjectMusic("ref", lengthMs = 7000))
-        val old = Project("legacy", "Concert", clips = group.clips(), audioClips = listOf(master), multicam = group)
-        val migrated = checkNotNull(Project.decode(Project.encode(old)))
-        assertEquals(listOf(Multicam.GROUP_FILE), migrated.clips.map { it.file })
+        val old = Project("legacy", "Concert", clips = group.clips(), audioClips = listOf(master))
+        val json = org.json.JSONObject(Project.encode(old)).put("version", 3).put("multicam", group.toJson())
+        val migrated = checkNotNull(Project.decode(json.toString()))
+        assertEquals(listOf(migrated.multicamGroups.single().file), migrated.clips.map { it.file })
         assertEquals(listOf("a", "b"), migrated.renderedClips().map { it.file })
-        assertEquals(setOf(4000L), migrated.multicam?.manualCuts)
+        assertEquals(setOf(4000L), migrated.multicamGroups.single().montage.manualCuts)
     }
 }

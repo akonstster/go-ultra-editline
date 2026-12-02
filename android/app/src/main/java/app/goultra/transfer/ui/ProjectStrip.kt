@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
@@ -80,7 +81,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 import app.goultra.transfer.camera.CameraFile
 import app.goultra.transfer.camera.Project
-import app.goultra.transfer.camera.Multicam
+import androidx.compose.ui.text.style.TextOverflow
 import app.goultra.transfer.camera.ProjectClip
 
 /**
@@ -149,8 +150,9 @@ internal fun ProjectStrip(
     playingNow: Int?,
     onPlay: (Int) -> Unit,
     onCarrying: (Boolean) -> Unit,
-    onEditMulticam: () -> Unit,
+    onEditMulticam: (String) -> Unit,
     onEdit: (CameraFile, ProjectClip) -> Unit,
+    onAddFiles: () -> Unit,
 ) {
     val density = LocalDensity.current
     val cardWpx = with(density) { CARD_W.toPx() }
@@ -181,7 +183,7 @@ internal fun ProjectStrip(
     // lifted the card that used to stand there after a reorder, and the real one rode in the empty place instead.
     val keysNow by rememberUpdatedState(keys)
     val countNow by rememberUpdatedState(count)
-    fun geometry() = StripGeometry(cardWpx, gapPx, edgePx, stripW.toFloat(), countNow, 1f - (1f - CARRY_SCALE) * zoom.value)
+    fun geometry() = StripGeometry(cardWpx, gapPx, edgePx, stripW.toFloat(), countNow + 1, 1f - (1f - CARRY_SCALE) * zoom.value)
     // Where each card is drawn, in slots: a spring that follows its place, so the cards part and close organically.
     val slots = remember(p.id) { HashMap<Any, Animatable<Float, AnimationVector1D>>() }
 
@@ -426,11 +428,24 @@ internal fun ProjectStrip(
                         width = CARD_W,
                         playing = i == playingNow,
                         onEdit = {
-                            if (clip.file == Multicam.GROUP_FILE) onEditMulticam()
+                            val group = p.groupForCard(clip.file)
+                            if (group != null) onEditMulticam(group.id)
                             else vm.projectFile(clip.file)?.let { onEdit(it, clip) }
                         },
                     )
                 }
+            }
+        }
+        if (count in visible && !settling) {
+            Box(
+                Modifier.offset { IntOffset((geometry().center(count.toFloat(), scroll) - cardWpx / 2f).roundToInt(), 0) }
+                    .width(CARD_W).height(CARD_W / 1.5f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .clickable(onClick = onAddFiles),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.Add, tr("Добавить файлы", "Add files"), tint = MaterialTheme.colorScheme.primary)
             }
         }
     }
@@ -480,7 +495,9 @@ private fun ClipCard(
                         .padding(horizontal = 3.dp, vertical = 1.dp)
                         // A still has neither sound nor movement to play: its length is what its card is about, and
                         // tapping the length opens it (asked for on the phone, 07.11).
-                        .then(if (clip.role == ProjectClip.Role.STILL) Modifier.clickable { askingLength = true } else Modifier),
+                        .then(if (clip.role == ProjectClip.Role.STILL) Modifier.clickable {
+                            if (app.goultra.transfer.camera.ProjectSolid.colour(clip.file) != null) onEdit() else askingLength = true
+                        } else Modifier),
                     color = Color.White,
                     fontSize = 10.sp,
                 )
@@ -494,9 +511,11 @@ private fun ClipCard(
                     )
                 }
             }
-            if (clip.file == Multicam.GROUP_FILE) {
-                Text(tr("Мультикам", "Multicam"), Modifier.align(Alignment.Center),
-                    color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelMedium)
+            p.groupForCard(clip.file)?.let { group ->
+                Text(group.name.ifBlank { tr("Мультикам", "Multicam") },
+                    Modifier.align(Alignment.Center).padding(horizontal = 6.dp),
+                    color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (p.baseFile == clip.file) {
                 Text("★", Modifier.align(Alignment.BottomEnd).padding(2.dp), color = Color.White, fontSize = 13.sp)
@@ -504,11 +523,15 @@ private fun ClipCard(
             // The pencil on the left, the cross on the right: opposite corners, so neither is hit by accident — and each
             // of them is a good third of a card, since a card of the strip is small and a finger is not (asked for on
             // the phone, 07.11: at 20 dp the pencil and the cross could not be hit at all).
-            IconButton(onEdit, Modifier.align(Alignment.TopStart).padding(2.dp).size(34.dp).background(Color(0x66000000), CircleShape)) {
-                Icon(Icons.Filled.Edit, tr("Править куски", "Edit pieces"), tint = Color.White, modifier = Modifier.size(18.dp))
+            IconButton(onEdit, Modifier.align(Alignment.TopStart).padding(2.dp).size(28.dp)) {
+                Box(Modifier.size(24.dp).background(Color(0x66000000), CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.Edit, tr("Править куски", "Edit pieces"), tint = Color.White, modifier = Modifier.size(14.dp))
+                }
             }
-            IconButton({ confirming = true }, Modifier.align(Alignment.TopEnd).padding(2.dp).size(34.dp).background(Color(0x66000000), CircleShape)) {
-                Icon(Icons.Filled.Close, tr("Убрать кусок", "Remove the clip"), tint = Color.White, modifier = Modifier.size(18.dp))
+            IconButton({ confirming = true }, Modifier.align(Alignment.TopEnd).padding(2.dp).size(28.dp)) {
+                Box(Modifier.size(24.dp).background(Color(0x66000000), CircleShape), contentAlignment = Alignment.Center) {
+                    Icon(Icons.Filled.Close, tr("Убрать кусок", "Remove the clip"), tint = Color.White, modifier = Modifier.size(14.dp))
+                }
             }
             // The file was edited since (its piece is gone) or is not on the list any more: say so rather than play it.
             if (missing || stale) {

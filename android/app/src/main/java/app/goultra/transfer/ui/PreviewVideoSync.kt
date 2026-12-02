@@ -3,6 +3,7 @@ package app.goultra.transfer.ui
 /**
  * Music is the master clock. Small errors only change the rate of the picture player. A stall can leave the
  * picture far behind, where one forward seek avoids spending the rest of the clip catching up.
+ * The picture player's own audible source audio shares its rate and seeks, so keep it steady while it is heard.
  */
 internal class PreviewVideoSync {
     data class Correction(val speed: Float = 1f, val seekToMs: Long? = null)
@@ -15,7 +16,12 @@ internal class PreviewVideoSync {
         recovered = false
     }
 
-    fun update(pictureMs: Long, musicMs: Long?, elapsedMs: Long, currentSpeed: Float): Correction {
+    fun update(pictureMs: Long, musicMs: Long?, elapsedMs: Long, currentSpeed: Float,
+               audibleClipAudio: Boolean = false): Correction {
+        if (audibleClipAudio) {
+            reset()
+            return Correction()
+        }
         if (musicMs == null) {
             lagSinceMs = null
             return Correction()

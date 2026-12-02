@@ -1,7 +1,9 @@
-# GO Ultra Transfer
+# GO Ultra Editline
 
-A small open-source Android app for the **Insta360 GO Ultra** camera — an alternative to the official app when you
-just want your files and control of the camera: **no account, no ads, no cloud**.
+An Android video editor and companion for the **Insta360 GO Ultra** camera. Edit footage from your phone
+with multicam, automatic montage and on-device captions, or connect the camera to control shooting and transfer files.
+**No account, no ads, no cloud.**
+All features are free. Use the editor for client work and monetized videos without feature or export quotas.
 
 It wakes the camera over Bluetooth (even a switched-off one), joins the camera's Wi-Fi on its own, lists the files
 with previews, plays or opens them straight from the camera, downloads them to the phone's gallery (in the
@@ -149,7 +151,7 @@ Open **Projects** to edit local video, photos and audio on Android. Camera conne
 - **Music videos, travel films and sports highlights.** Build a first cut on the phone with automatic montage using beats and musical accents. Each audio clip has its own beat grid. Check the current BPM, listen to the metronome, set a fixed tempo or adjust drop markers on the timeline.
 - **Longer edits.** Trim and split footage, arrange several audio clips with fades and crossfades, and undo or redo changes from History. A multicam group can move with its reference audio inside a larger project.
 
-See the [project website](https://akonstster.github.io/go-ultra-transfer/) for examples and the [0.18 release notes](../../releases/tag/v0.18) for the complete overview.
+See the [project website](https://akonstster.github.io/go-ultra-editline/) for examples and the [1.0.0 release notes](../../releases/tag/v1.0.0) for the latest changes.
 
 ## Requirements
 
@@ -228,13 +230,15 @@ their owners. The protocol was recovered by observation; use at your own risk.
 
 ## License
 
-[MIT](LICENSE)
+The [GO Ultra Editline License](LICENSE) allows free use of every feature, including paid editing and monetized exports. Selling or commercially distributing the app or a modified version, modifying it for that purpose, or incorporating protected project code into a commercial product or service requires the author's prior written permission. For licensing requests, [contact the author on GitHub](https://github.com/akonstster).
+
+Previously published MIT versions remain available under their original terms. Third-party components retain their own licenses.
 
 ## Short description in other languages
 
 ### Русский
 
-**GO Ultra Transfer** — простое Android-приложение для камеры **Insta360 GO Ultra** вместо официального: без
+**GO Ultra Editline** — простое Android-приложение для камеры **Insta360 GO Ultra** вместо официального: без
 аккаунта, рекламы и облака. Будит камеру по Bluetooth и сам подключается к её Wi-Fi, показывает файлы с превью,
 проигрывает и открывает их прямо с камеры, качает в галерею телефона (в фоне, с докачкой), удаляет с карты.
 Есть трансляция (на весь экран, если повернуть телефон), запись и фото с телефона (в том числе с выключенным
@@ -245,7 +249,7 @@ their owners. The protocol was recovered by observation; use at your own risk.
 
 ### English
 
-**GO Ultra Transfer** — a small open-source Android app for the **Insta360 GO Ultra**, an alternative to the
+**GO Ultra Editline** — a small Android app for the **Insta360 GO Ultra**, an alternative to the
 official one: no account, no ads, no cloud. It wakes the camera over Bluetooth and joins its Wi-Fi by itself, lists
 files with previews, plays and opens them straight from the camera, downloads them to the phone's gallery (in the
 background, with resume) and deletes them from the card. It has a live view (full screen when the phone is turned
@@ -257,7 +261,7 @@ Insta360.
 
 ### Français
 
-**GO Ultra Transfer** — une petite application Android open source pour la caméra **Insta360 GO Ultra**, en
+**GO Ultra Editline** — une petite application Android pour la caméra **Insta360 GO Ultra**, en
 alternative à l'application officielle : sans compte, sans publicité, sans cloud. Elle réveille la caméra en
 Bluetooth et rejoint son Wi-Fi toute seule, affiche les fichiers avec aperçu, les lit et les ouvre directement depuis
 la caméra, les télécharge dans la galerie du téléphone (en arrière-plan, avec reprise) et les supprime de la carte.
@@ -270,7 +274,7 @@ projet non affilié à Insta360.
 
 ### Italiano
 
-**GO Ultra Transfer** — una piccola app Android open source per la **Insta360 GO Ultra**, alternativa a quella
+**GO Ultra Editline** — una piccola app Android per la **Insta360 GO Ultra**, alternativa a quella
 ufficiale: senza account, senza pubblicità, senza cloud. Sveglia la camera via Bluetooth e si collega da sola al suo
 Wi-Fi, mostra i file con l'anteprima, li riproduce e li apre direttamente dalla camera, li scarica nella galleria del
 telefono (in background, con ripresa) e li cancella dalla scheda. Offre l'anteprima dal vivo (a schermo intero girando
@@ -282,7 +286,7 @@ ricostruito a ritroso; nessun legame con Insta360.
 
 ### Español
 
-**GO Ultra Transfer** — una pequeña app Android de código abierto para la cámara **Insta360 GO Ultra**, alternativa a
+**GO Ultra Editline** — una pequeña app Android para la cámara **Insta360 GO Ultra**, alternativa a
 la oficial: sin cuenta, sin anuncios y sin nube. Despierta la cámara por Bluetooth y se conecta sola a su Wi-Fi,
 muestra los archivos con vista previa, los reproduce y los abre directamente desde la cámara, los descarga en la
 galería del teléfono (en segundo plano, con reanudación) y los borra de la tarjeta. Tiene vista en directo (a pantalla
@@ -294,7 +298,7 @@ recodificar**; el vídeo se puede recortar y el color corregir (I-Log → Rec.70
 
 ### Deutsch
 
-**GO Ultra Transfer** — eine kleine Open-Source-Android-App für die Kamera **Insta360 GO Ultra** als Alternative zur
+**GO Ultra Editline** — eine kleine Android-App für die Kamera **Insta360 GO Ultra** als Alternative zur
 offiziellen: ohne Konto, ohne Werbung, ohne Cloud. Sie weckt die Kamera per Bluetooth und verbindet sich selbst mit
 ihrem WLAN, zeigt die Dateien mit Vorschau, spielt sie ab und öffnet sie direkt von der Kamera, lädt sie in die
 Galerie des Handys (im Hintergrund, mit Fortsetzen) und löscht sie von der Karte. Dazu: Livebild (im Querformat
@@ -306,7 +310,7 @@ Videos lassen sich schneiden und die Farbe anpassen (I-Log → Rec.709, Film-Pre
 
 ### Português
 
-**GO Ultra Transfer** — um pequeno app Android de código aberto para a câmara **Insta360 GO Ultra**, alternativa à
+**GO Ultra Editline** — um pequeno app Android para a câmara **Insta360 GO Ultra**, alternativa à
 oficial: sem conta, sem anúncios e sem nuvem. Acorda a câmara por Bluetooth e liga-se sozinha ao Wi-Fi dela, mostra os
 ficheiros com pré-visualização, reproduz e abre-os diretamente da câmara, descarrega-os para a galeria do telefone (em
 segundo plano, com retoma) e apaga-os do cartão. Tem vista ao vivo (ecrã inteiro ao virar o telefone), gravação e
@@ -318,7 +322,7 @@ sem ligação à Insta360.
 
 ### Türkçe
 
-**GO Ultra Transfer** — **Insta360 GO Ultra** kamerası için resmî uygulamaya alternatif, küçük ve açık kaynaklı bir
+**GO Ultra Editline** — **Insta360 GO Ultra** kamerası için resmî uygulamaya alternatif, küçük bir
 Android uygulaması: hesap yok, reklam yok, bulut yok. Kamerayı Bluetooth ile uyandırır, kendi Wi-Fi'sine bağlanır,
 dosyaları önizlemeli olarak listeler, doğrudan kameradan oynatır ve açar, telefonun galerisine indirir (arka planda,
 devam ettirilebilir) ve karttan siler. Canlı görüntü (telefon yan çevrilince tam ekran), telefondan kayıt ve fotoğraf
@@ -329,7 +333,7 @@ mühendislikle çözüldü; Insta360 ile bağlantısı yoktur.
 
 ### 中文（简体）
 
-**GO Ultra Transfer** —— 一款面向 **Insta360 GO Ultra** 相机的小型开源 Android 应用，可替代官方应用：无需账号、
+**GO Ultra Editline** —— 一款面向 **Insta360 GO Ultra** 相机的小型 Android 应用，可替代官方应用：无需账号、
 没有广告、不依赖云端。它通过蓝牙唤醒相机并自动连接相机的 Wi-Fi，带预览地列出文件，可直接从相机播放和打开，
 下载到手机相册（后台下载、断点续传），并能从存储卡删除文件。还有实时预览（手机横放即全屏）、手机录制与拍照
 （息屏也能录制——通知栏里的「停止」）、长时间拍摄的省电模式、录制中切换 TimeShift 速度，以及 12 种模式的
@@ -338,7 +342,7 @@ mühendislikle çözüldü; Insta360 ile bağlantısı yoktur.
 
 ### 日本語
 
-**GO Ultra Transfer** — **Insta360 GO Ultra** 向けの小さなオープンソース Android アプリで、公式アプリの代替です。
+**GO Ultra Editline** — **Insta360 GO Ultra** 向けの小さな Android アプリで、公式アプリの代替です。
 アカウント不要、広告なし、クラウドなし。Bluetooth でカメラを起こして自動でその Wi-Fi につなぎ、ファイルを
 サムネイル付きで一覧表示し、カメラから直接再生・表示し、スマホのギャラリーへダウンロード（バックグラウンド、
 レジューム対応）し、カードから削除します。ライブビュー（スマホを横向きにすると全画面）、スマホからの録画と

@@ -4,14 +4,20 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Effect
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.util.Clock
+import androidx.media3.datasource.DataSource
 import androidx.media3.effect.Presentation
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultDecoderFactory
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExoPlayerAssetLoader
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
 import kotlinx.coroutines.CompletableDeferred
@@ -22,6 +28,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
 import kotlin.coroutines.coroutineContext
+import kotlin.math.roundToInt
 
 /**
  * Low-resolution copies of the phone's own videos, used by the project preview instead of the originals. Decoding a
@@ -34,22 +41,30 @@ import kotlin.coroutines.coroutineContext
  */
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 class PreviewProxyCache(context: Context, private val log: (String) -> Unit = {}) {
+    internal data class ColourRange(val look: String, val camera: String?, val fromMs: Long, val toMs: Long)
+
+    internal data class ColourRender(
+        val range: ColourRange,
+        val input: String,
+        val effects: List<Effect>,
+        val cameraSource: DataSource.Factory? = null,
+    )
+
     companion object {
         /** A source whose longer side is above this is worth a 540-line preview copy. */
         internal const val LONG_SIDE = 960
-        private const val SHORT_SIDE = 540
         private const val BITRATE = 2_500_000
 
         /** Frequent key frames: a piece starts at an arbitrary time inside the long copy, and a 1 s GOP made the
          * player decode up to a second of frames before the first one could be shown (97–105 ms at each join). */
         private const val GOP_SECONDS = 0.25f
-        private const val KEY_VERSION = 2
+        private const val KEY_VERSION = 3
         private const val PART = ".part.mp4"
         private const val READY = ".mp4"
 
-        /** The resolution of a copy: the longer side stays near 960, the shorter near 540, the aspect untouched. */
-        internal fun size(width: Int, height: Int): Pair<Int, Int> =
-            if (width >= height) LONG_SIDE to SHORT_SIDE else SHORT_SIDE to LONG_SIDE
+        /** The target height preserves the source's orientation and limits its longest edge. */
+        internal fun targetHeight(width: Int, height: Int): Int =
+            ((height.toDouble() * LONG_SIDE / maxOf(width, height) / 2).roundToInt() * 2).coerceAtLeast(2)
 
         /** Whether a source of this size is worth copying; unknown dimensions are inspected before deciding. */
         internal fun needsProxy(width: Int?, height: Int?): Boolean {
@@ -71,6 +86,8 @@ class PreviewProxyCache(context: Context, private val log: (String) -> Unit = {}
 
     init {
         dir.mkdirs()
+        // No encodes are active yet. An interrupted process can leave unfinished copies behind.
+        dir.listFiles { file -> file.isFile && file.name.endsWith(PART) }.orEmpty().forEach { it.delete() }
     }
 
     /** A ready copy for [file], or null while it has to be made. */
@@ -89,29 +106,47 @@ class PreviewProxyCache(context: Context, private val log: (String) -> Unit = {}
      * Makes the copy for [file] if it is missing. Returns null for a file that needs none, or when the phone cannot
      * encode it (the original is still playable, so a failed copy is only a missed optimisation, never an error).
      */
-    suspend fun ensure(file: CameraFile): File? {
-        if (!eligible(file)) return null
+    fun pickerSampleFor(file: CameraFile): File? =
+        File(dir, keyFor(file) + ".picker" + READY).takeIf { file.isOnPhone && it.isFile && it.length() > 0L }
+
+    internal fun colourProxyFor(file: CameraFile, range: ColourRange): File? =
+        File(dir, colourKey(file, range) + READY).takeIf { it.isFile && it.length() > 0L }
+
+    suspend fun ensure(file: CameraFile, sampleMs: Long? = null): File? = ensure(file, sampleMs, colour = null)
+
+    internal suspend fun ensureColour(file: CameraFile, colour: ColourRender): File? = ensure(file, null, colour)
+
+    private suspend fun ensure(file: CameraFile, sampleMs: Long?, colour: ColourRender?): File? {
+        if (file.kind != MediaKind.VIDEO || colour == null && (!file.isOnPhone || sampleMs == null && !eligible(file))) return null
         migrateIfNeeded()
-        proxyFor(file)?.let { touch(file); return it }
-        val uri = file.localUri ?: return null
-        val (width, height) = dimensions(uri) ?: (file.width to file.height)
-        if (!needsProxy(width, height)) return null
-        val key = keyFor(file)
+        val existing = when {
+            colour != null -> colourProxyFor(file, colour.range)
+            sampleMs != null -> pickerSampleFor(file)
+            else -> proxyFor(file)
+        }
+        existing?.let { it.setLastModified(System.currentTimeMillis()); return it }
+        val uri = colour?.input ?: file.localUri ?: return null
+        val (width, height) = (if (colour?.cameraSource == null) dimensions(uri) else null) ?: (file.width to file.height)
+        if (colour == null && sampleMs == null && !needsProxy(width, height)) return null
+        val key = when {
+            colour != null -> colourKey(file, colour.range)
+            sampleMs != null -> keyFor(file) + ".picker"
+            else -> keyFor(file)
+        }
         val out = File(dir, key + READY)
-        val part = File(dir, key + PART)
-        synchronized(lock) { part.delete() }
-        val (targetWidth, targetHeight) = size(width!!, height!!)
-        val edited = EditedMediaItem.Builder(MediaItem.Builder().setUri(Uri.parse(uri)).build())
+        val part = File(dir, key + "." + java.util.UUID.randomUUID() + PART)
+        val targetHeight = targetHeight(width?.takeIf { it > 0 } ?: 960, height?.takeIf { it > 0 } ?: 540)
+        val item = MediaItem.Builder().setUri(Uri.parse(uri))
+        val until = colour?.range?.toMs ?: sampleMs
+        if (until != null) item.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
+            .setStartPositionMs(colour?.range?.fromMs ?: 0L).setEndPositionMs(until).build())
+        val edited = EditedMediaItem.Builder(item.build())
             .setEffects(
                 Effects(
                     emptyList(),
                     listOf(
-                        Presentation.createForWidthAndHeight(
-                            targetWidth,
-                            targetHeight,
-                            Presentation.LAYOUT_SCALE_TO_FIT,
-                        ),
-                    ),
+                        Presentation.createForHeight(targetHeight),
+                    ) + colour?.effects.orEmpty(),
                 ),
             )
             .build()
@@ -119,7 +154,6 @@ class PreviewProxyCache(context: Context, private val log: (String) -> Unit = {}
             EditedMediaItemSequence.Builder(listOf(edited)).build(),
         ).build()
         val done = CompletableDeferred<Unit>()
-        var failed = false
         val encoder = DefaultEncoderFactory.Builder(app)
             .setRequestedVideoEncoderSettings(
                 VideoEncoderSettings.Builder()
@@ -130,6 +164,12 @@ class PreviewProxyCache(context: Context, private val log: (String) -> Unit = {}
             .setEnableFallback(true)
             .build()
         val transformer = Transformer.Builder(app)
+            .apply {
+                colour?.cameraSource?.let { source ->
+                    setAssetLoaderFactory(ExoPlayerAssetLoader.Factory(app, DefaultDecoderFactory.Builder(app).build(),
+                        Clock.DEFAULT, DefaultMediaSourceFactory(source)))
+                }
+            }
             .setVideoMimeType(MimeTypes.VIDEO_H264)
             .setAudioMimeType(MimeTypes.AUDIO_AAC)
             .setEncoderFactory(encoder)
@@ -143,7 +183,6 @@ class PreviewProxyCache(context: Context, private val log: (String) -> Unit = {}
                     exportResult: androidx.media3.transformer.ExportResult,
                     exportException: androidx.media3.transformer.ExportException,
                 ) {
-                    failed = true
                     done.completeExceptionally(exportException)
                 }
             })
@@ -161,7 +200,8 @@ class PreviewProxyCache(context: Context, private val log: (String) -> Unit = {}
                 }
             }
             return out.takeIf { it.isFile && it.length() > 0L }
-                ?.also { log("превью-копия ${file.name}: ${it.length() / 1024} КБ, ${targetWidth}×${targetHeight}") }
+                ?.also { log("превью-копия ${file.name}: ${it.length() / 1024} КБ, высота ${targetHeight}px" +
+                    if (colour != null) ", цвет ${colour.range.fromMs}–${colour.range.toMs}" else "") }
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
             log("превью-копия ${file.name}: ${e.javaClass.simpleName}: ${e.message}")
@@ -172,15 +212,14 @@ class PreviewProxyCache(context: Context, private val log: (String) -> Unit = {}
                     runCatching { transformer.cancel() }
                 }
             }
-            if (failed) part.delete()
+            part.delete()
         }
     }
 
     /** Frees space, least recently used first; [keep] is never deleted. */
     fun trim(maxBytes: Long, keep: File? = null) {
         synchronized(lock) {
-            dir.listFiles { f -> f.isFile && f.name.endsWith(PART) }.orEmpty().forEach { it.delete() }
-            val ready = dir.listFiles { f -> f.isFile && f.name.endsWith(READY) }.orEmpty()
+            val ready = dir.listFiles { f -> f.isFile && f.name.endsWith(READY) && !f.name.endsWith(PART) }.orEmpty()
             var total = ready.sumOf { it.length() }
             if (total <= maxBytes) return
             for (f in ready.sortedBy { it.lastModified() }) {
@@ -224,12 +263,19 @@ class PreviewProxyCache(context: Context, private val log: (String) -> Unit = {}
             file.created?.atZone(java.time.ZoneId.systemDefault())?.toInstant()?.toEpochMilli(),
         )
 
+    private fun colourKey(file: CameraFile, range: ColourRange): String = keyFor(
+        "colour1|${keyFor(file)}|${range.camera.orEmpty()}|${range.look}", range.fromMs, range.toMs,
+    )
+
     private suspend fun dimensions(uri: String): Pair<Int?, Int?>? = withContext(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(app, Uri.parse(uri))
             fun key(name: Int) = retriever.extractMetadata(name)?.toIntOrNull()
-            key(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH) to key(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+            val width = key(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+            val height = key(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+            val rotation = key(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION) ?: 0
+            if (rotation % 180 == 0) width to height else height to width
         } catch (e: Exception) {
             null
         } finally {

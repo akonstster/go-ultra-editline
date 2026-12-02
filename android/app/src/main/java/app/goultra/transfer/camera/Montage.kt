@@ -14,6 +14,7 @@ import kotlin.random.Random
  * walks a cursor through each of them and cuts as many musical pieces as it needs. Nothing in a camera file changes.
  */
 object Montage {
+    data class Custom(val shotMs: Long = 0L, val snapToBeat: Boolean = true, val alternateOften: Boolean = true)
     /** A piece shorter than this is not worth a card (and a cut no eye can follow): it is left in the source. */
     const val MIN_PIECE_MS = 400L
 
@@ -88,8 +89,14 @@ object Montage {
      * moves does not walk away from the picture. A tiny slot is merged into its neighbour: a 60 ms cut is a mistake,
      * not an accent.
      */
-    fun slots(scenario: Scenario, dynamics: Dynamics, track: Track, targetMs: Long, seed: Long = 0L): List<Slot> {
+    fun slots(scenario: Scenario, dynamics: Dynamics, track: Track, targetMs: Long, seed: Long = 0L,
+              custom: Custom = Custom()): List<Slot> {
         if (targetMs < MIN_PIECE_MS) return emptyList()
+        if (scenario == Scenario.CUSTOM) {
+            if (custom.shotMs > 0L) return customSlots(track, targetMs, custom)
+            if (!custom.snapToBeat) return slots(scenario, dynamics, track.copy(beats = emptyList(), drops = emptyList(),
+                activeDropMs = null, fallbackBeatMs = 500L), targetMs, seed)
+        }
         val offset = track.offsetMs.coerceAtLeast(0L)
         val drops = track.projectDrops(targetMs)
         val activeDrop = track.activeDropMs
@@ -150,6 +157,34 @@ object Montage {
         return mergedTiny(slots, forcedSet, activeDrop)
     }
 
+    internal fun usesMusicalTiming(scenario: Scenario, custom: Custom): Boolean =
+        scenario != Scenario.CUSTOM || custom.snapToBeat
+
+    private fun customSlots(track: Track, target: Long, custom: Custom): List<Slot> {
+        val step = custom.shotMs.coerceIn(1_000L, 10_000L)
+        val offset = track.offsetMs.coerceAtLeast(0L)
+        val beats = if (custom.snapToBeat) track.beats.map { it - offset }.filter { it in 1 until target }.sorted() else emptyList()
+        val drops = if (custom.snapToBeat) track.projectDrops(target) else emptyList()
+        val slots = buildList {
+            var start = 0L
+            for (end in drops + target) {
+                while (end - start >= step + MIN_PIECE_MS) {
+                    val ideal = start + step
+                    val hit = beats.binarySearch(ideal)
+                    val next = if (hit >= 0) hit else -hit - 1
+                    val at = sequenceOf(beats.getOrNull(next), beats.getOrNull(next - 1)).filterNotNull()
+                        .filter { it - start >= MIN_PIECE_MS && end - it >= MIN_PIECE_MS && abs(it - ideal) <= step / 4L }
+                        .minByOrNull { abs(it - ideal) } ?: ideal
+                    add(Slot(start, at, intensity(track, start)))
+                    start = at
+                }
+                add(Slot(start, end, intensity(track, start)))
+                start = end
+            }
+        }
+        return mergedTiny(slots, drops.toSet(), track.activeDropMs?.minus(offset)?.takeIf { it in drops })
+    }
+
     /**
      * The track's loudness at [projectMs], 0…1: the curve made by [intensities], shifted by the track's offset; 0.5
      * when nothing was measured, so a silent or unread curve does not make the montage refuse to work.
@@ -198,6 +233,8 @@ object Montage {
         pool: List<Source>,
         track: Track,
         seed: Long = 0L,
+        preserveDuration: Boolean = false,
+        custom: Custom = Custom(),
     ): Result {
         val sources = pool.filter { it.durationMs > 0L || it.isStill }
         val materialMs = sources.sumOf {
@@ -212,9 +249,9 @@ object Montage {
         }
 
         val plannedMs = if (sources.any { it.isStill }) targetMs else minOf(targetMs, materialMs)
-        val slots = slots(scenario, dynamics, track, plannedMs, seed)
+        val slots = slots(scenario, dynamics, track, plannedMs, seed, custom)
         if (slots.isEmpty()) return Result(emptyList(), targetMs, 0L, true, 0)
-        val dropCuts = track.projectDrops(plannedMs).toHashSet()
+        val dropCuts = if (usesMusicalTiming(scenario, custom)) track.projectDrops(plannedMs).toHashSet() else emptySet()
 
         val cursors = sources.mapIndexed { index, source ->
             Cursor(
@@ -229,9 +266,10 @@ object Montage {
         for ((slotIndex, slot) in slots.withIndex()) {
             if (slot.durationMs < MIN_PIECE_MS) continue
             var left = slot.durationMs
-            while (left >= MIN_PIECE_MS) {
+            val minimum = if (preserveDuration) 1L else MIN_PIECE_MS
+            while (left >= minimum) {
                 val candidates = cursors.filter {
-                    (it.source.isStill && it.used == 0) || (!it.source.isStill && it.remainingMs >= MIN_PIECE_MS)
+                    (it.source.isStill && it.used == 0) || (!it.source.isStill && it.remainingMs >= minimum)
                 }
                 if (candidates.isEmpty()) break
                 val previous = out.lastOrNull()
@@ -256,6 +294,8 @@ object Montage {
                     atMs = null,
                     role = cursor.source.clip.role,
                     energy = cursor.source.clip.energy,
+                    captionId = cursor.source.clip.captionId,
+                    framing = cursor.source.clip.framing,
                 )
                 cursor.advance(take, slotIndex)
                 left -= take
@@ -284,6 +324,7 @@ object Montage {
                 prev.file == clip.file &&
                 prev.role == clip.role &&
                 prev.atMs == clip.atMs &&
+                prev.framing == clip.framing &&
                 prev.toMs == clip.fromMs
             if (join) out[out.lastIndex] = prev!!.copy(toMs = clip.toMs) else out += clip
         }
@@ -297,10 +338,11 @@ object Montage {
         val toMs: Long,
         val role: ProjectClip.Role,
         val atMs: Long?,
+        val framing: ClipFraming,
     )
 
     private fun editSignature(clips: List<ProjectClip>): List<EditKey> =
-        clips.map { EditKey(it.file, it.fromMs, it.toMs, it.role, it.atMs) }
+        clips.map { EditKey(it.file, it.fromMs, it.toMs, it.role, it.atMs, it.framing) }
 
     private val EVEN_PATTERNS = arrayOf(
         intArrayOf(8, 8, 12, 8),
@@ -395,7 +437,8 @@ object Montage {
 
         fun continues(previous: ProjectClip?): Boolean = previous != null &&
             previous.role != ProjectClip.Role.STILL && !source.isStill &&
-            previous.role == source.clip.role && previous.file == source.clip.file && previous.toMs == atMs
+            previous.role == source.clip.role && previous.file == source.clip.file &&
+            previous.framing == source.clip.framing && previous.toMs == atMs
 
         fun consumption(nextMs: Long): Double = if (source.isStill) phase
             else (atMs - startMs + phase * minOf(nextMs, remainingMs)) / (source.toMs - startMs)

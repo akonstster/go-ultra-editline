@@ -118,7 +118,7 @@ class MainActivity : ComponentActivity() {
                 val shareLog = {
                     val send = Intent(Intent.ACTION_SEND)
                         .setType("text/plain")
-                        .putExtra(Intent.EXTRA_SUBJECT, tr("insta360 transfer — журнал", "insta360 transfer — log"))
+                        .putExtra(Intent.EXTRA_SUBJECT, tr("GO Ultra Editline — журнал", "GO Ultra Editline — log"))
                         .putExtra(Intent.EXTRA_TEXT, controller.logText())
                     startActivity(Intent.createChooser(send, tr("Отправить журнал", "Send log")))
                 }
@@ -146,7 +146,7 @@ class MainActivity : ComponentActivity() {
                     LaunchedEffect(recordRequested) {
                         if (recordRequested) {
                             recordRequested = false
-                            withPermissions(controller::onRecordShortcut)
+                            if (!controller.editorOnly) withPermissions(controller::onRecordShortcut)
                         } else if (hasPermissions) {
                             controller.autoConnect()
                         }

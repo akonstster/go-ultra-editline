@@ -25,12 +25,13 @@ class PreviewProxyCacheTest {
     }
 
     @Test
-    fun `the copy keeps the orientation and fits 960 by 540`() {
-        assertEquals(960 to 540, PreviewProxyCache.size(1920, 1080))
-        assertEquals(960 to 540, PreviewProxyCache.size(3840, 2160))
-        assertEquals(540 to 960, PreviewProxyCache.size(1080, 1920))
-        // The pair is the box Presentation fits into; a square becomes 540x540 inside it, not a stretched frame.
-        assertEquals(960 to 540, PreviewProxyCache.size(1000, 1000))
+    fun `proxy height keeps the longest edge near 960 across aspect ratios`() {
+        assertEquals(540, PreviewProxyCache.targetHeight(1920, 1080))
+        assertEquals(540, PreviewProxyCache.targetHeight(3840, 2160))
+        assertEquals(960, PreviewProxyCache.targetHeight(1080, 1920))
+        assertEquals(960, PreviewProxyCache.targetHeight(1000, 1000))
+        assertEquals(720, PreviewProxyCache.targetHeight(1600, 1200))
+        assertEquals(400, PreviewProxyCache.targetHeight(1920, 800))
     }
 
     @Test

@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -52,6 +51,8 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,12 +78,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import app.goultra.transfer.R
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -91,12 +95,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import app.goultra.transfer.camera.CameraFile
 import app.goultra.transfer.camera.MediaKind
 import app.goultra.transfer.camera.Project
@@ -144,55 +153,21 @@ fun GalleryScreen(
     Scaffold(
         topBar = {
             if (!editor) TopAppBar(
-                title = { Text(if (selectionCount > 0) tr("Выбрано: %s", "Selected: %s").format(selectionCount) else "insta360 transfer") },
+                title = {
+                    Text(when {
+                        selectionCount > 0 -> tr("Выбрано: %s", "Selected: %s").format(selectionCount)
+                        vm.editorOnly -> tr("Видеоредактор", "Video editor")
+                        else -> stringResource(R.string.app_name)
+                    })
+                },
                 navigationIcon = {
                     if (selectionCount > 0) {
                         IconButton(vm::clearSelection) { Icon(Icons.Filled.Close, tr("Снять выбор", "Clear selection")) }
                     }
                 },
                 actions = {
-                    // Delete sits up here, far from «Скачать» at the bottom, and always asks first.
-                    if (selectionCount > 0 && vm.tab == Tab.FILES && vm.conn == ConnState.Connected && vm.selectedFiles.none { it.isOnPhone }) {
-                        var confirm by remember { mutableStateOf(false) }
-                        IconButton({ confirm = true }, enabled = !vm.deleting && vm.download == null) {
-                            Icon(Icons.Filled.Delete, tr("Удалить с камеры", "Delete from camera"))
-                        }
-                        if (confirm) {
-                            AlertDialog(
-                                onDismissRequest = { confirm = false },
-                                icon = { Icon(Icons.Filled.Delete, null) },
-                                title = { Text(tr("Удалить с камеры?", "Delete from the camera?")) },
-                                text = {
-                                    Text(
-                                        if (selectionCount == 1) {
-                                            tr(
-                                                "Файл будет удалён с карты камеры — восстановить его будет нельзя. " +
-                                                    "Уже скачанная копия в галерее телефона останется.",
-                                                "The file will be deleted from the camera's card and can't be recovered. " +
-                                                    "A copy already in the phone's gallery stays.",
-                                            )
-                                        } else {
-                                            tr(
-                                                "%s будут удалены с карты камеры — восстановить их " +
-                                                    "будет нельзя. Уже скачанные копии в галерее телефона останутся.",
-                                                "%s will be deleted from the camera's card and can't be " +
-                                                    "recovered. Copies already in the phone's gallery stay.",
-                                            ).format(countLabel(selectionCount))
-                                        },
-                                    )
-                                },
-                                confirmButton = {
-                                    TextButton(
-                                        { confirm = false; vm.deleteSelected() },
-                                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                                    ) { Text(tr("Удалить", "Delete")) }
-                                },
-                                dismissButton = { TextButton({ confirm = false }) { Text(tr("Отмена", "Cancel")) } },
-                            )
-                        }
-                    }
                     // The «камера не подключена» bar put away: connecting from up here.
-                    if (vm.connectBarHidden && vm.tab == Tab.FILES && selectionCount == 0 && vm.conn != ConnState.Connected && vm.conn !is ConnState.Working) {
+                    if (!vm.editorOnly && vm.connectBarHidden && vm.tab == Tab.FILES && selectionCount == 0 && vm.conn != ConnState.Connected && vm.conn !is ConnState.Working) {
                         IconButton(connect) { Icon(Icons.Filled.Videocam, tr("Подключить камеру", "Connect the camera")) }
                     }
                     // Videos and photos from elsewhere on the phone, to view, cut and colour (with or without the camera).
@@ -216,18 +191,18 @@ fun GalleryScreen(
                     vm.update?.let { UpdateDialog(vm, it) { vm.dismissUpdate() } }
                     IconButton({ menu = true }) { Icon(Icons.Filled.MoreVert, tr("Меню", "Menu")) }
                     DropdownMenu(menu, { menu = false }) {
-                        DropdownMenuItem({ Text(tr("Камера", "Camera")) }, { menu = false; showCamera = true })
-                        if (vm.conn != ConnState.Idle) {
+                        if (!vm.editorOnly) DropdownMenuItem({ Text(tr("Камера", "Camera")) }, { menu = false; showCamera = true })
+                        if (!vm.editorOnly && vm.conn != ConnState.Idle) {
                             DropdownMenuItem({ Text(tr("Отключиться", "Disconnect")) }, { menu = false; vm.disconnect() })
                         }
                         DropdownMenuItem({ Text(tr("Настройки", "Settings")) }, { menu = false; showSettings = true })
                         DropdownMenuItem({ Text(tr("О приложении", "About")) }, { menu = false; showAbout = true })
                         DropdownMenuItem({ Text(tr("Проверить обновление", "Check for updates")) }, { menu = false; vm.checkUpdate(manual = true) })
-                        DropdownMenuItem({ Text(tr("Настроить камеру заново", "Set up the camera again")) }, { menu = false; vm.restartOnboarding() })
-                        DropdownMenuItem({ Text(tr("Другая камера (альфа)…", "Another camera (alpha)…")) }, { menu = false; onOpenOsc() })
+                        if (!vm.editorOnly) DropdownMenuItem({ Text(tr("Настроить камеру заново", "Set up the camera again")) }, { menu = false; vm.restartOnboarding() })
+                        if (!vm.editorOnly) DropdownMenuItem({ Text(tr("Другая камера (альфа)…", "Another camera (alpha)…")) }, { menu = false; onOpenOsc() })
                         DropdownMenuItem({ Text(tr("Отправить журнал", "Send log")) }, { menu = false; onShareLog() })
                         // Developer tools, in debug builds only.
-                        if (vm.isDebugBuild) {
+                        if (vm.isDebugBuild && !vm.editorOnly) {
                             DropdownMenuItem({ Text(tr("Диагностика", "Diagnostics")) }, { menu = false; onOpenDiagnostics() })
                         }
                         if (vm.isDebugBuild && vm.isLinked) {
@@ -249,24 +224,26 @@ fun GalleryScreen(
         bottomBar = { if (vm.tab == Tab.FILES) BottomPanel(vm) },
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
-            if (!editor) TabRow(selectedTabIndex = vm.tab.ordinal) {
+            if (!editor) TabRow(selectedTabIndex = if (vm.editorOnly) {
+                if (vm.tab == Tab.PROJECTS) 1 else 0
+            } else vm.tab.ordinal) {
                 Tab(vm.tab == Tab.FILES, { vm.tab = Tab.FILES; vm.touch() }, text = { Text(tr("Файлы", "Files")) })
-                Tab(vm.tab == Tab.CAMERA, { vm.tab = Tab.CAMERA; vm.touch() }, text = { Text(tr("Камера", "Camera")) })
+                if (!vm.editorOnly) Tab(vm.tab == Tab.CAMERA, { vm.tab = Tab.CAMERA; vm.touch() }, text = { Text(tr("Камера", "Camera")) })
                 Tab(vm.tab == Tab.PROJECTS, { vm.tab = Tab.PROJECTS; vm.touch() }, text = { Text(tr("Проекты", "Projects")) })
             }
-            PhoneRadiosBanner(vm)
+            if (!vm.editorOnly) PhoneRadiosBanner(vm)
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when {
-                    vm.tab == Tab.CAMERA -> CameraTab(vm, connect, onRecord)
+                    !vm.editorOnly && vm.tab == Tab.CAMERA -> CameraTab(vm, connect, onRecord)
                     vm.tab == Tab.PROJECTS -> {
                         val open = vm.seenProject
                         if (open == null) ProjectsTab(vm) else ProjectScreen(vm, open)
                         // The file editor opens over the project screen as well: a card taps through to its piece.
                         vm.viewing?.let { FileViewer(vm, it, snackbar, vm.projectEditorStartMs) { vm.viewing = null } }
                     }
-                    vm.conn == ConnState.Connected -> FileGrid(vm, snackbar)
+                    vm.editorOnly || vm.conn == ConnState.Connected -> FileGrid(vm, snackbar)
                     // No camera: what is already on the phone, with the way to connect above it.
-                    vm.listedFiles.isNotEmpty() -> Column(Modifier.fillMaxSize()) {
+                    vm.listedFiles.isNotEmpty() || vm.fileProject != null -> Column(Modifier.fillMaxSize()) {
                         if (!vm.connectBarHidden) ConnectBar(vm.conn, connect, vm::hideConnectBar)
                         FileGrid(vm, snackbar)
                     }
@@ -274,6 +251,9 @@ fun GalleryScreen(
                 }
             }
         }
+    }
+    vm.projectExportResult?.let {
+        ProjectExportResultDialog(it, vm.inBackground, vm::dismissProjectExportResult)
     }
     // Phone turned sideways on the camera tab: full-screen live view (the tilt sensor runs only here).
     var sideways = 0
@@ -406,8 +386,37 @@ private fun FileGrid(vm: CameraController, snackbar: SnackbarHostState) {
     }
     vm.viewing?.let { FileViewer(vm, it, snackbar) { vm.viewing = null } }
     val files = vm.visibleFiles
+    val project = vm.fileProject
+    var projectsMenu by remember { mutableStateOf(false) }
+    var audioPreview by remember { mutableStateOf<CameraFile?>(null) }
+    val context = LocalContext.current
+    val playingAudio = audioPreview?.takeIf { audio ->
+        vm.viewing == null && !vm.inBackground && vm.selected.isEmpty() && files.any { it.localUri == audio.localUri }
+    }
+    LaunchedEffect(playingAudio) { if (playingAudio == null) audioPreview = null }
+    if (playingAudio != null) {
+        DisposableEffect(playingAudio) {
+            val player = ExoPlayer.Builder(context).build()
+            player.addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(state: Int) {
+                    if (state == Player.STATE_ENDED && audioPreview == playingAudio) audioPreview = null
+                }
+                override fun onPlayerError(error: PlaybackException) {
+                    if (audioPreview == playingAudio) {
+                        audioPreview = null
+                        vm.message = tr("Предпросмотр недоступен", "Preview unavailable")
+                    }
+                }
+            })
+            player.setMediaItem(MediaItem.fromUri(checkNotNull(playingAudio.localUri)))
+            player.prepare()
+            player.play()
+            onDispose { player.release() }
+        }
+    }
     val byDay = remember(files) { files.groupBy { it.created?.toLocalDate() } }
     val gridState = rememberLazyGridState()
+    LaunchedEffect(vm.filter, project?.id) { gridState.scrollToItem(0) }
     LaunchedEffect(gridState) {
         snapshotFlow { gridState.firstVisibleItemIndex }.collect { vm.touch() } // scrolling counts as activity
     }
@@ -420,8 +429,23 @@ private fun FileGrid(vm: CameraController, snackbar: SnackbarHostState) {
             // Counted once per change of the list (vm.filterCounts), not on every tap.
             val counts = vm.filterCounts
             val pick = vm::chooseFilter
-            FilterChip(vm.filter == Filter.ALL, { pick(Filter.ALL) }, { Text(tr("Все %s", "All %s").format(counts.all)) })
-            if (!vm.showsPhone) {
+            FilterChip(project == null && vm.filter == Filter.ALL, { pick(Filter.ALL) }, { Text(tr("Все %s", "All %s").format(counts.all)) })
+            if (vm.projects.isNotEmpty()) Box {
+                FilterChip(project != null, { projectsMenu = true }, {
+                    Text(project?.name ?: tr("Проекты", "Projects"), Modifier.widthIn(max = 160.dp),
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                })
+                DropdownMenu(projectsMenu, { projectsMenu = false }) {
+                    for (item in vm.projects) {
+                        DropdownMenuItem(text = { Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            onClick = { projectsMenu = false; vm.showProjectFiles(item) })
+                    }
+                }
+            }
+            if (project != null) IconButton({ vm.openFileProject(project) }) {
+                Icon(Icons.Filled.FolderOpen, tr("Открыть проект", "Open project"))
+            }
+            if (!vm.editorOnly && !vm.showsPhone) {
                 FilterChip(vm.filter == Filter.CAMERA, { pick(Filter.CAMERA) }, { Text(tr("Камера %s", "Camera %s").format(counts.camera)) })
             }
             FilterChip(vm.filter == Filter.PHOTO, { pick(Filter.PHOTO) }, { Text(tr("Фото %s", "Photos %s").format(counts.photos)) })
@@ -431,6 +455,7 @@ private fun FileGrid(vm: CameraController, snackbar: SnackbarHostState) {
             fun Extra(f: Filter, count: Int, label: String) {
                 if (count > 0 || vm.filter == f) FilterChip(vm.filter == f, { pick(f) }, { Text("$label $count") })
             }
+            Extra(Filter.AUDIO, counts.all - counts.photos - counts.videos, tr("Аудио", "Audio"))
             Extra(Filter.FAVORITE, counts.favorites, "♥")
             Extra(Filter.ADDED, counts.added, tr("Добавленные", "Added"))
             Extra(Filter.COLOURED, counts.coloured, tr("Свой цвет", "Own colour"))
@@ -444,10 +469,11 @@ private fun FileGrid(vm: CameraController, snackbar: SnackbarHostState) {
             verticalArrangement = Arrangement.spacedBy(4.dp),
             modifier = Modifier.fillMaxSize(),
         ) {
-            if (vm.filter == Filter.CAMERA && files.isEmpty()) {
-                item(key = "empty-camera", span = { GridItemSpan(maxLineSpan) }) {
+            if (files.isEmpty() && (project != null || vm.filter == Filter.CAMERA)) {
+                item(key = "empty-files", span = { GridItemSpan(maxLineSpan) }) {
                     Text(
-                        tr("На камере нет файлов", "No files on the camera"),
+                        if (project == null) tr("На камере нет файлов", "No files on the camera")
+                        else tr("Ничего не найдено", "No results"),
                         modifier = Modifier.fillMaxWidth().padding(24.dp),
                         textAlign = TextAlign.Center,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -474,7 +500,11 @@ private fun FileGrid(vm: CameraController, snackbar: SnackbarHostState) {
                         // Already in a project (by name — the camera's file and its phone copy are the same shot).
                         inProject = file.name in vm.projectFiles,
                         // With the video's own colour on it; drawn again when a colour changes.
-                        loadThumbnail = { if (it.kind == MediaKind.AUDIO) null else vm.tileImage(it) },
+                        loadThumbnail = { vm.tileImage(it) },
+                        audioPlaying = playingAudio?.localUri == file.localUri && playingAudio != null,
+                        onAudioPreview = if (file.kind == MediaKind.AUDIO && file.localUri != null && vm.selected.isEmpty()) ({
+                            audioPreview = if (playingAudio?.localUri == file.localUri) null else file
+                        }) else null,
                         colourKey = if (file.kind == MediaKind.VIDEO || vm.canColourPhoto(file)) vm.lookKeys[file.name] else null,
                         // Tap opens; long press starts selecting, then taps add / remove (like a gallery). On the
                         // phone list a selection is for sharing; with the camera it is for its card (download,
@@ -482,7 +512,6 @@ private fun FileGrid(vm: CameraController, snackbar: SnackbarHostState) {
                         onClick = {
                             when {
                                 missing -> vm.missingFileMessage()
-                                vm.selected.isEmpty() && file.kind == MediaKind.AUDIO -> vm.toggle(file)
                                 vm.selected.isEmpty() -> open(file)
                                 selectable(file) -> vm.toggle(file)
                                 else -> notSelectable()
@@ -524,6 +553,8 @@ private fun FileTile(
     added: Boolean,
     inProject: Boolean,
     loadThumbnail: suspend (CameraFile) -> ImageBitmap?,
+    audioPlaying: Boolean,
+    onAudioPreview: (() -> Unit)?,
     colourKey: String?,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
@@ -532,6 +563,7 @@ private fun FileTile(
     // A just-taken shot may not be readable yet (the camera is still writing it): fresh files retry a few times.
     // And by the phone copy: a file saved again under the same name is a new gallery item.
     val thumb by produceState<ImageBitmap?>(null, file.uri, file.size, file.localUri, colourKey) {
+        if (file.kind == MediaKind.AUDIO) return@produceState
         val fresh = file.created?.isAfter(java.time.LocalDateTime.now().minusMinutes(10)) == true
         var attempt = 0
         while (true) {
@@ -552,12 +584,18 @@ private fun FileTile(
         thumb?.let { Image(it, file.name, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
             ?: Text(
                 if (file.kind == MediaKind.AUDIO) file.name else file.name.substringBefore('_'),
-                Modifier.align(Alignment.Center),
+                Modifier.align(Alignment.Center).padding(horizontal = 8.dp)
+                    .padding(bottom = if (onAudioPreview != null) 32.dp else 0.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontSize = 12.sp,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
+        if (onAudioPreview != null) IconButton(onAudioPreview,
+            Modifier.align(Alignment.Center).padding(top = 46.dp).size(48.dp)) {
+            Icon(if (audioPlaying) Icons.Filled.Stop else Icons.Filled.PlayArrow,
+                if (audioPlaying) tr("Стоп", "Stop") else tr("Играть", "Play"))
+        }
         val label = when {
             missing -> null // the badge below says «нет на карте»
             file.kind == MediaKind.AUDIO -> "♫ " + (file.durationSec?.let(::formatDuration) ?: "")
@@ -633,18 +671,6 @@ private fun FileTile(
 /** « · пачка 3 из 10» while a batch save runs. */
 private fun batchNote(vm: CameraController): String = vm.batch?.let { tr(" · пачка %s из %s", " · batch %s of %s").format(it.index, it.count) } ?: ""
 
-/** «Сохранить» for the selected videos: one choice for all of them ([BatchSaveDialog]). */
-@Composable
-private fun SaveSelected(vm: CameraController, selection: List<CameraFile>) {
-    val videos = selection.filter { it.kind == MediaKind.VIDEO }
-    if (videos.isEmpty()) return
-    var ask by remember { mutableStateOf(false) }
-    IconButton({ ask = true }, enabled = vm.download == null && vm.export == null) {
-        Icon(Icons.Filled.SaveAlt, tr("Сохранить выбранные видео", "Save the selected videos"), tint = MaterialTheme.colorScheme.primary)
-    }
-    if (ask) BatchSaveDialog(vm, videos) { ask = false }
-}
-
 /**
  * The save of several videos at once, with the choices of the viewer's «Сохранить» applied to each: whole / each one's
  * marked pieces, as shot / each one's own colour, sound on / off; camera files with colour downloaded first or read
@@ -706,42 +732,33 @@ private fun BatchSaveDialog(vm: CameraController, videos: List<CameraFile>, onDi
     )
 }
 
-/** The copied colour (from the viewer's colour panel) onto all selected videos at once; shown while one is copied. */
-@Composable
-private fun PasteColour(vm: CameraController, selection: List<CameraFile>) {
-    if (vm.copiedLook == null || selection.none { it.kind == MediaKind.VIDEO }) return
-    IconButton(vm::pasteLookToSelected) {
-        Icon(Icons.Filled.ContentPaste, tr("Вставить цвет в выбранные видео", "Paste the colour into the selected videos"), tint = MaterialTheme.colorScheme.primary)
-    }
-}
-
 /**
  * «В проект»: the selected files into a montage project — each video with the pieces it has today (edited on the
  * phone or the camera's marks), each photo as a still. See `memory-bank/projects-plan.md`; the pieces are only
  * referenced, the files themselves are not touched.
  */
 @Composable
-private fun AddToProject(vm: CameraController, selection: List<CameraFile>) {
-    var picking by remember { mutableStateOf(false) }
+private fun AddToProject(vm: CameraController, selection: List<CameraFile>, onDismiss: () -> Unit) {
+    var picking by remember { mutableStateOf(true) }
     var creating by remember { mutableStateOf(false) }
     var placing by remember { mutableStateOf<Project?>(null) }
     val hasVideo = selection.any { it.kind == MediaKind.VIDEO }
     fun take(p: Project, at: ProjectPlacement) {
         vm.addToProject(p, selection, at)
+        vm.showProject(p)
+        vm.tab = Tab.PROJECTS
         vm.clearSelection()
         picking = false
         creating = false
         placing = null
-    }
-    IconButton({ vm.reloadProjects(); picking = true }) {
-        Icon(Icons.AutoMirrored.Filled.PlaylistAdd, tr("В проект", "Add to project"), tint = MaterialTheme.colorScheme.primary)
+        onDismiss()
     }
     if (picking) {
         AlertDialog(
-            onDismissRequest = { picking = false },
+            onDismissRequest = onDismiss,
             title = { Text(tr("В проект", "Add to project")) },
             text = {
-                Column {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     vm.projects.forEach { p ->
                         TextButton({
                             if (selection.all { it.kind == MediaKind.AUDIO } || p.clips.isEmpty() && !hasVideo) {
@@ -756,7 +773,7 @@ private fun AddToProject(vm: CameraController, selection: List<CameraFile>) {
                 }
             },
             confirmButton = {},
-            dismissButton = { TextButton({ picking = false }) { Text(tr("Отмена", "Cancel")) } },
+            dismissButton = { TextButton(onDismiss) { Text(tr("Отмена", "Cancel")) } },
         )
     }
     if (creating) {
@@ -764,7 +781,7 @@ private fun AddToProject(vm: CameraController, selection: List<CameraFile>) {
             title = tr("Новый проект", "New project"),
             confirm = tr("Создать", "Create"),
             initial = "",
-            onDismiss = { creating = false },
+            onDismiss = onDismiss,
             onDone = { name ->
                 val project = vm.createProject(name)
                 if (hasVideo) {
@@ -776,7 +793,7 @@ private fun AddToProject(vm: CameraController, selection: List<CameraFile>) {
     }
     placing?.let { p ->
         AlertDialog(
-            onDismissRequest = { placing = null },
+            onDismissRequest = onDismiss,
             title = { Text(tr("Куда добавить файлы?", "Where to add the files?")) },
             text = {
                 Column {
@@ -787,12 +804,13 @@ private fun AddToProject(vm: CameraController, selection: List<CameraFile>) {
                     if (hasVideo) TextButton({
                         placing = null
                         vm.openMulticamPicker(p, selection)
+                        onDismiss()
                         vm.clearSelection()
                     }) { Text(tr("Мультикам", "Multicam")) }
                 }
             },
             confirmButton = {},
-            dismissButton = { TextButton({ placing = null }) { Text(tr("Отмена", "Cancel")) } },
+            dismissButton = { TextButton(onDismiss) { Text(tr("Отмена", "Cancel")) } },
         )
     }
 }
@@ -833,35 +851,11 @@ private fun BottomPanel(vm: CameraController) {
         }
         return
     }
-    if (progress == null && (vm.showsPhone || (selection.isNotEmpty() && selection.all { it.isOnPhone }))) {
-        // The phone list: a selection can be shared.
-        if (selection.isEmpty()) return
-        val context = LocalContext.current
-        Surface(tonalElevation = 3.dp) {
-            Row(
-                Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(tr("%s шт.", "%s items").format(selection.size) + " · ${formatSize(selection.sumOf { it.size ?: 0L })}", Modifier.weight(1f))
-                PasteColour(vm, selection)
-                SaveSelected(vm, selection)
-                // A project takes the phone's files as readily as the camera's (their marks live in the file itself).
-                AddToProject(vm, selection)
-                // Added files: off the list (they stay on the phone).
-                if (selection.all { it.isAdded }) {
-                    IconButton({ vm.removeAdded(selection) }) {
-                        Icon(Icons.Filled.PlaylistRemove, tr("Убрать из списка", "Take off the list"), tint = MaterialTheme.colorScheme.primary)
-                    }
-                }
-                Button({ share(context, selection); vm.clearSelection() }) {
-                    Icon(Icons.Filled.Share, null, Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(tr("Поделиться", "Share"))
-                }
-            }
-        }
+    if (progress == null && selection.isNotEmpty()) {
+        SelectionActions(vm, selection)
         return
     }
+    if (progress == null && vm.showsPhone) return
     if (progress == null && (vm.conn != ConnState.Connected)) return
     Surface(tonalElevation = 3.dp) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp)) {
@@ -883,21 +877,6 @@ private fun BottomPanel(vm: CameraController) {
                         modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                     )
                 }
-                selection.isNotEmpty() -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    var askAlready by remember { mutableStateOf(0) }
-                    Text(
-                        tr("%s шт.", "%s items").format(selection.size) + " · ${formatSize(selection.sumOf { it.size ?: 0L })}",
-                        Modifier.weight(1f),
-                    )
-                    PasteColour(vm, selection)
-                    SaveSelected(vm, selection)
-                    AddToProject(vm, selection)
-                    Button({
-                        val already = vm.selectedAlreadyDownloaded
-                        if (already > 0) askAlready = already else vm.downloadSelected(overwrite = false)
-                    }) { Text(tr("Скачать", "Download")) }
-                    if (askAlready > 0) AlreadyDownloadedDialog(vm, askAlready) { askAlready = 0 }
-                }
                 else -> Row(verticalAlignment = Alignment.CenterVertically) {
                     // Files the camera only lists (not on the card) don't count: nothing to download.
                     val newCount = vm.notDownloadedCount
@@ -916,6 +895,105 @@ private fun BottomPanel(vm: CameraController) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SelectionActions(vm: CameraController, selection: List<CameraFile>) {
+    val context = LocalContext.current
+    val phone = selection.all { it.isOnPhone }
+    val camera = selection.none { it.isOnPhone } && vm.conn == ConnState.Connected
+    val videos = selection.filter { it.kind == MediaKind.VIDEO }
+    var menu by remember { mutableStateOf(false) }
+    var picking by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var askAlready by remember { mutableStateOf(0) }
+    Surface(tonalElevation = 3.dp) {
+        Row(
+            Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                tr("%s шт.", "%s items").format(selection.size) + " · ${formatSize(selection.sumOf { it.size ?: 0L })}",
+                Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            Box {
+                TextButton({ menu = true }) {
+                    Text(tr("Ещё", "More"))
+                    Icon(Icons.Filled.MoreVert, null)
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false },
+                    containerColor = Color(0xFF25292E)) {
+                    @Composable
+                    fun Action(icon: ImageVector, label: String, enabled: Boolean = true, run: () -> Unit) {
+                        val tint = if (enabled) Color.White else Color(0xFF9A9EA4)
+                        DropdownMenuItem(text = { Text(label, color = tint) },
+                            leadingIcon = { Icon(icon, null, tint = tint) }, enabled = enabled,
+                            onClick = { menu = false; run() })
+                    }
+                    Action(Icons.AutoMirrored.Filled.PlaylistAdd, tr("В проект", "Add to project")) {
+                        vm.reloadProjects()
+                        picking = true
+                    }
+                    Action(Icons.Filled.Share, tr("Поделиться", "Share"), phone) {
+                        share(context, selection)
+                        vm.clearSelection()
+                    }
+                    Action(Icons.Filled.SaveAlt, tr("Скачать", "Download"), camera) {
+                        val already = vm.selectedAlreadyDownloaded
+                        if (already > 0) askAlready = already else vm.downloadSelected(overwrite = false)
+                    }
+                    Action(Icons.Filled.SaveAlt, tr("Сохранить выбранные видео", "Save the selected videos"), videos.isNotEmpty()) {
+                        saving = true
+                    }
+                    Action(Icons.Filled.ContentPaste, tr("Вставить цвет в выбранные видео", "Paste the colour into the selected videos"),
+                        vm.copiedLook != null && videos.isNotEmpty(), vm::pasteLookToSelected)
+                    Action(Icons.Filled.PlaylistRemove, tr("Убрать из списка", "Take off the list"), selection.all { it.isAdded }) {
+                        vm.removeAdded(selection)
+                    }
+                    Action(Icons.Filled.Delete, tr("Удалить с камеры", "Delete from camera"), camera && !vm.deleting) {
+                        confirmDelete = true
+                    }
+                }
+            }
+        }
+    }
+    if (picking) AddToProject(vm, selection) { picking = false }
+    if (saving && videos.isNotEmpty()) BatchSaveDialog(vm, videos) { saving = false }
+    if (askAlready > 0) AlreadyDownloadedDialog(vm, askAlready) { askAlready = 0 }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            icon = { Icon(Icons.Filled.Delete, null) },
+            title = { Text(tr("Удалить с камеры?", "Delete from the camera?")) },
+            text = {
+                Text(
+                    if (selection.size == 1) {
+                        tr(
+                            "Файл будет удалён с карты камеры — восстановить его будет нельзя. " +
+                                "Уже скачанная копия в галерее телефона останется.",
+                            "The file will be deleted from the camera's card and can't be recovered. " +
+                                "A copy already in the phone's gallery stays.",
+                        )
+                    } else {
+                        tr(
+                            "%s будут удалены с карты камеры — восстановить их " +
+                                "будет нельзя. Уже скачанные копии в галерее телефона останутся.",
+                            "%s will be deleted from the camera's card and can't be " +
+                                "recovered. Copies already in the phone's gallery stay.",
+                        ).format(countLabel(selection.size))
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    { confirmDelete = false; vm.deleteSelected() },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) { Text(tr("Удалить", "Delete")) }
+            },
+            dismissButton = { TextButton({ confirmDelete = false }) { Text(tr("Отмена", "Cancel")) } },
+        )
     }
 }
 

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -17,6 +18,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -24,11 +26,14 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import java.util.Locale
+import app.goultra.transfer.camera.CaptionPreset
+import app.goultra.transfer.camera.LocalWhisper
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
@@ -81,19 +86,46 @@ object AppPrefs {
     var previewCacheMb by mutableStateOf(PREVIEW_CACHE_DEFAULT_MB)
         private set
 
+    var projectPreviewColour by mutableStateOf(false)
+        private set
+    internal var whisperModel by mutableStateOf(LocalWhisper.Model.BASE)
+        private set
+    internal var captionPreset by mutableStateOf(CaptionPreset.ORIGINAL)
+        private set
+
     fun init(context: Context) {
         this.context = context.applicationContext
         val prefs = context.getSharedPreferences(FILE, 0)
         theme = runCatching { ThemeMode.valueOf(prefs.getString("theme", null)!!) }.getOrDefault(ThemeMode.SYSTEM)
         language = runCatching { LanguageMode.valueOf(prefs.getString("language", null)!!) }.getOrDefault(LanguageMode.SYSTEM)
         metronome = prefs.getBoolean("metronome", false)
+        projectPreviewColour = prefs.getBoolean("projectPreviewColour", false)
+        whisperModel = LocalWhisper.Model.entries.firstOrNull { it.name == prefs.getString("whisperModel", null) }
+            ?: LocalWhisper.Model.BASE
+        captionPreset = CaptionPreset.entries.firstOrNull { it.name == prefs.getString("captionPreset", null) }
+            ?: CaptionPreset.ORIGINAL
         previewCacheMb = prefs.getInt("previewCacheMb", PREVIEW_CACHE_DEFAULT_MB)
             .takeIf { it in PREVIEW_CACHE_MB } ?: PREVIEW_CACHE_DEFAULT_MB
+    }
+
+    internal fun chooseWhisperModel(model: LocalWhisper.Model) {
+        whisperModel = model
+        context?.getSharedPreferences(FILE, 0)?.edit()?.putString("whisperModel", model.name)?.apply()
+    }
+
+    internal fun chooseCaptionPreset(preset: CaptionPreset) {
+        captionPreset = preset
+        context?.getSharedPreferences(FILE, 0)?.edit()?.putString("captionPreset", preset.name)?.apply()
     }
 
     fun chooseMetronome(on: Boolean) {
         metronome = on
         context?.getSharedPreferences(FILE, 0)?.edit()?.putBoolean("metronome", on)?.apply()
+    }
+
+    fun chooseProjectPreviewColour(on: Boolean) {
+        projectPreviewColour = on
+        context?.getSharedPreferences(FILE, 0)?.edit()?.putBoolean("projectPreviewColour", on)?.apply()
     }
 
     fun chooseTheme(mode: ThemeMode) {
@@ -136,7 +168,11 @@ fun AppSettingsDialog(vm: CameraController, onDismiss: () -> Unit) {
     var languagesOpen by remember { mutableStateOf(false) }
     var cacheSizesOpen by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { vm.refreshPreviewCacheUsage() }
+    var confirmSpeechClear by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        vm.refreshPreviewCacheUsage()
+        vm.refreshSpeechCacheUsage()
+    }
     if (confirmClear) {
         AlertDialog(
             onDismissRequest = { confirmClear = false },
@@ -158,11 +194,29 @@ fun AppSettingsDialog(vm: CameraController, onDismiss: () -> Unit) {
             dismissButton = { TextButton({ confirmClear = false }) { Text(tr("Отмена", "Cancel")) } },
         )
     }
+    if (confirmSpeechClear) {
+        AlertDialog(
+            onDismissRequest = { confirmSpeechClear = false },
+            title = { Text(tr("Очистить кэш распознавания?", "Clear the recognition cache?")) },
+            text = { Text(tr("Для повторного создания субтитров понадобится распознать речь заново.",
+                "Creating auto captions again will require speech recognition.")) },
+            confirmButton = {
+                TextButton({
+                    confirmSpeechClear = false
+                    vm.clearSpeechCache()
+                }) { Text(tr("Очистить", "Clear")) }
+            },
+            dismissButton = { TextButton({ confirmSpeechClear = false }) { Text(tr("Отмена", "Cancel")) } },
+        )
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr("Настройки", "Settings")) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (vm.editorOnly) TextButton({ onDismiss(); vm.restartOnboarding() }) {
+                    Text(tr("Подключить GO Ultra", "Connect GO Ultra"))
+                }
                 Text(tr("Тема", "Theme"), style = MaterialTheme.typography.titleSmall)
                 ChoiceRow(
                     listOf(
@@ -187,6 +241,16 @@ fun AppSettingsDialog(vm: CameraController, onDismiss: () -> Unit) {
                             )
                         }
                     }
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    Modifier.fillMaxWidth().toggleable(AppPrefs.projectPreviewColour, role = Role.Switch,
+                        onValueChange = AppPrefs::chooseProjectPreviewColour).padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(tr("Цветокоррекция в предпросмотре проекта", "Colour grading in project preview"),
+                        modifier = Modifier.weight(1f).padding(end = 12.dp))
+                    Switch(checked = AppPrefs.projectPreviewColour, onCheckedChange = null)
                 }
                 Spacer(Modifier.height(16.dp))
                 Text(tr("Кэш предпросмотра", "Preview cache"), style = MaterialTheme.typography.titleSmall)
@@ -230,6 +294,15 @@ fun AppSettingsDialog(vm: CameraController, onDismiss: () -> Unit) {
                         else tr("Очистить кэш превью", "Clear the preview cache"),
                     )
                 }
+                Spacer(Modifier.height(16.dp))
+                Text(tr("Кэш распознавания", "Speech recognition cache"), style = MaterialTheme.typography.titleSmall)
+                Text(bytesText(vm.speechCacheBytes), style = MaterialTheme.typography.bodySmall)
+                Text(tr("Скачанные модели Whisper: %s", "Downloaded Whisper models: %s").format(bytesText(vm.whisperModelBytes)),
+                    style = MaterialTheme.typography.bodySmall)
+                TextButton({ confirmSpeechClear = true }, enabled = !vm.speechCacheClearing) {
+                    Text(if (vm.speechCacheClearing) tr("Очищаю…", "Clearing…")
+                    else tr("Очистить кэш распознавания", "Clear the recognition cache"))
+                }
             }
         },
         confirmButton = { TextButton(onDismiss) { Text(tr("Готово", "Done")) } },
@@ -246,13 +319,15 @@ private fun cacheSize(mb: Int): String {
     return "$value " + tr("ГБ", "GB")
 }
 
-/** Bytes as megabytes below a gigabyte, else gigabytes with one decimal, in the language's decimal separator. */
+/** Keep small but non-empty caches visible and use the language's decimal separator. */
 private fun bytesText(bytes: Long): String {
     val mb = bytes / (1024.0 * 1024.0)
-    val (value, unit) = if (mb < 1024.0) {
-        String.format(Locale.ROOT, "%.1f", mb) to tr("МБ", "MB")
-    } else {
-        String.format(Locale.ROOT, "%.1f", mb / 1024.0) to tr("ГБ", "GB")
+    val (value, unit) = when {
+        bytes == 0L -> "0" to tr("КБ", "KB")
+        bytes < 1024L -> "<1" to tr("КБ", "KB")
+        mb < 1.0 -> String.format(Locale.ROOT, "%.1f", bytes / 1024.0) to tr("КБ", "KB")
+        mb < 1024.0 -> String.format(Locale.ROOT, "%.1f", mb) to tr("МБ", "MB")
+        else -> String.format(Locale.ROOT, "%.1f", mb / 1024.0) to tr("ГБ", "GB")
     }
     return (if (AppPrefs.languageTag == "ru") value.replace('.', ',') else value) + " " + unit
 }

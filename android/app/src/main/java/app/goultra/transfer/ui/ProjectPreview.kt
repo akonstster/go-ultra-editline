@@ -1,13 +1,26 @@
 package app.goultra.transfer.ui
 
+import app.goultra.transfer.camera.PositionedText
+import app.goultra.transfer.camera.ProjectTextCue
+import app.goultra.transfer.camera.MediaKind
+import app.goultra.transfer.camera.Multicam
+import app.goultra.transfer.camera.ProjectSolid
+import app.goultra.transfer.camera.ClipFraming
+import app.goultra.transfer.camera.FrameFit
+import app.goultra.transfer.camera.ProjectFrame
+import app.goultra.transfer.camera.framePlacement
+import app.goultra.transfer.R
+
 import android.graphics.Bitmap
 import android.os.SystemClock
+import android.view.LayoutInflater
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -30,23 +44,33 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material3.Slider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.media3.common.MediaItem
+import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
@@ -61,10 +85,11 @@ import androidx.media3.exoplayer.image.ImageRenderer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.preload.DefaultPreloadManager
 import androidx.media3.exoplayer.source.preload.TargetPreloadStatusControl
+import kotlinx.coroutines.delay
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.jpeg.JpegExtractor
 import androidx.media3.ui.PlayerView
-import kotlinx.coroutines.delay
+import androidx.media3.ui.AspectRatioFrameLayout
 import java.util.concurrent.atomic.AtomicInteger
 import app.goultra.transfer.camera.CameraFile
 import app.goultra.transfer.camera.ProjectClip
@@ -76,8 +101,9 @@ import app.goultra.transfer.camera.ProjectAudioClip
  * its length is how long the picture stands: the player holds it that long and moves on to the next piece.
  */
 @androidx.annotation.OptIn(UnstableApi::class)
-private fun mediaItem(vm: CameraController, clip: ProjectClip, file: CameraFile, id: String): MediaItem {
-    val uri = vm.previewPlaybackUri(file)
+private fun mediaItem(piece: Piece, id: String): MediaItem {
+    val clip = piece.clip
+    val uri = checkNotNull(piece.playbackUri)
     // A stable per-card id: the same piece may legally appear twice in a project, and the preload manager keys
     // sources by MediaItem equality, while the player needs two independent items.
     val builder = MediaItem.Builder().setUri(uri).setMediaId(id)
@@ -87,8 +113,8 @@ private fun mediaItem(vm: CameraController, clip: ProjectClip, file: CameraFile,
     return builder
         .setClippingConfiguration(
             MediaItem.ClippingConfiguration.Builder()
-                .setStartPositionMs(clip.fromMs)
-                .setEndPositionMs(clip.toMs)
+                .setStartPositionMs(if (piece.coloured) 0L else clip.fromMs)
+                .setEndPositionMs(if (piece.coloured) clip.durationMs else clip.toMs)
                 .build(),
         )
         .build()
@@ -151,7 +177,8 @@ private class PhotoSink : ImageOutput {
  * One piece of the preview's playlist: its card ([at] — its place in the project's clips), its file, and whether that
  * file is out of reach right now ([offline]: then the piece plays as its card's frame, marked).
  */
-private class Piece(val at: IndexedValue<ProjectClip>, val file: CameraFile, val offline: Boolean) {
+private data class Piece(val at: IndexedValue<ProjectClip>, val file: CameraFile, val offline: Boolean,
+                         val playbackUri: String? = null, val coloured: Boolean = false) {
     val clip: ProjectClip get() = at.value
 }
 
@@ -169,6 +196,11 @@ internal fun ProjectPreview(
     vm: CameraController,
     clips: List<IndexedValue<ProjectClip>>,
     play: Int?,
+    backgroundColour: Int,
+    frame: ProjectFrame,
+    framingDraft: ClipFraming?,
+    onReframe: (ClipFraming) -> Unit,
+    onOpenFraming: (() -> Unit)?,
     onPlayed: () -> Unit,
     onPlaying: (Int?) -> Unit,
     carrying: Boolean,
@@ -181,6 +213,9 @@ internal fun ProjectPreview(
     /** The project's own music level: it is kept whether a track is picked or not. */
     musicVolume: Double = 1.0,
     heard: MusicClock,
+    captions: List<PositionedText>,
+    captionDraft: ProjectTextCue?,
+    onMoveCaption: (Float, Float) -> Unit,
     /** The project's own clock, told out every tick: where the film is, and whether it plays (the timeline draws by it). */
     onClock: (timeMs: Long, playing: Boolean) -> Unit = { _, _ -> },
     /** A jump asked from outside (a tap on the timeline), in project ms; [onSeeked] says it has been taken. */
@@ -188,15 +223,18 @@ internal fun ProjectPreview(
     onSeeked: () -> Unit = {},
     onScrub: (Long) -> Unit,
     keepProjectTime: Boolean = false,
+    voiceover: ProjectVoiceover,
     editorOpen: Boolean,
     openEditor: (() -> Unit)?,
 ) {
     val context = LocalContext.current
     // Every piece with its file: the real one, or — out of reach — a stand-in played as its card's frame.
-    val items = clips.map { e ->
+    val originals = clips.map { e ->
         val real = vm.previewFile(e.value.file)
         Piece(e, real ?: vm.offlineFile(e.value.file), offline = real == null)
     }
+    val colourEnabled = AppPrefs.projectPreviewColour
+    val colourKeys = if (colourEnabled) vm.lookKeys else emptyMap()
     var playing by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf<Float?>(null) }
     val availableProxyVersion = vm.previewProxyVersion
@@ -205,8 +243,21 @@ internal fun ProjectPreview(
     SideEffect {
         if (!playing && dragging == null) playlistProxyVersion = availableProxyVersion
     }
-    val signature = items.joinToString("|") { "${it.clip.file}:${it.clip.fromMs}-${it.clip.toMs}:${it.offline}:${it.clip.muteSource}" } +
-        ":proxy$playlistProxyVersion"
+    val items = remember(originals, colourKeys, playlistProxyVersion) {
+        originals.map { piece ->
+            val coloured = colourKeys[piece.file.name]?.let { vm.colouredPreviewUri(piece.file, piece.clip, it) }
+            val uri = coloured ?: if (piece.offline) null else vm.previewPlaybackUri(piece.file)
+            piece.copy(offline = uri == null, playbackUri = uri, coloured = coloured != null)
+        }
+    }
+    val photoLooks = remember(originals, colourKeys) {
+        originals.asSequence().map { it.file }.distinctBy { it.name }.filter(vm::canColourPhoto)
+            .mapNotNull { file -> colourKeys[file.name]?.let(ColorLook::decode)?.let { file.name to it } }.toMap()
+    }
+    val signature = items.joinToString("|") {
+        "${it.clip.file}:${it.clip.fromMs}-${it.clip.toMs}:${it.clip.muteSource}:${it.playbackUri}"
+    } +
+        ":proxy$playlistProxyVersion:colour$colourEnabled"
     // Read by the clock's loop, which outlives a composition: a list captured once named the wrong card after a change.
     val onPlayingNow by rememberUpdatedState(onPlaying)
     val onClockNow by rememberUpdatedState(onClock)
@@ -272,7 +323,9 @@ internal fun ProjectPreview(
     // The same pieces in the same order, only their cards' places moved (a photo taken out before them): no rebuild,
     // but the cards they stand for are the new ones.
     SideEffect {
-        if (inPlayer.map { it.clip to it.offline } == items.map { it.clip to it.offline }) {
+        if (inPlayer.size == items.size && inPlayer.indices.all { index ->
+                inPlayer[index].clip == items[index].clip && inPlayer[index].playbackUri == items[index].playbackUri
+            }) {
             inPlayer.clear()
             inPlayer.addAll(items)
         }
@@ -282,17 +335,51 @@ internal fun ProjectPreview(
     var resume by remember { mutableStateOf<Pair<ProjectClip, Long>?>(null) }
     // The piece the player is on: its picture is what the preview shows when that piece is a still.
     var current by remember(player) { mutableIntStateOf(0) }
+    var videoAspect by remember(player) { mutableStateOf<Float?>(null) }
     val totalMs = items.sumOf { it.clip.durationMs }
     // The clock of the whole timeline: absolute milliseconds, and its total.
     var shown by remember { mutableLongStateOf(0L) }
     val shownTotal = maxOf(totalMs, audioEndMs)
+    // The same window the preloader can open. Buffering still counts as playback for the camera's idle timer.
+    val pictureRemaining by remember(totalMs) { derivedStateOf { shown < totalMs } }
+    val needsCamera = playing && pictureRemaining && (current until minOf(items.size, current + 5)).any { index ->
+        val piece = items[index]
+        !piece.offline && !piece.file.isOnPhone && !piece.coloured
+    }
+    DisposableEffect(vm, needsCamera) {
+        if (needsCamera) vm.setProjectCameraPlayback(true)
+        onDispose { if (needsCamera) vm.setProjectCameraPlayback(false) }
+    }
     val musicPlayer = rememberProjectMusicPlayer(audioClips, shownTotal, beats, musicVolume, clickVolume)
+    val mutedForRecording = voiceover.muteMonitor && (voiceover.armed || voiceover.recording)
+    val recordMuteNow by rememberUpdatedState(mutedForRecording)
     var audioBuffering by remember(musicPlayer) { mutableStateOf(false) }
     var audioFailed by remember(musicPlayer) { mutableStateOf(false) }
+    SideEffect {
+        voiceover.playingPosition = {
+            if (!playing || dragging != null) null
+            else if (musicPlayer != null && musicPlayer.playerError == null) {
+                musicPlayer.currentPosition.takeIf { musicPlayer.isPlaying }
+            } else player.currentPosition.takeIf { player.isPlaying }?.let { position ->
+                clockAt(lengthsOf(inPlayer.map { it.clip }), player.currentMediaItemIndex, position)
+            }
+        }
+    }
+    DisposableEffect(voiceover, player) {
+        onDispose {
+            voiceover.finish()
+            voiceover.playingPosition = { null }
+            voiceover.startPlayback = {}
+        }
+    }
 
     fun setVideoSpeed(speed: Float) {
         if (player.playbackParameters.speed != speed) player.setPlaybackSpeed(speed)
     }
+
+    fun clipAudioAudible(): Boolean = !recordMuteNow && videoVolumeNow > 0.0 &&
+        inPlayer.getOrNull(player.currentMediaItemIndex)?.clip?.muteSource == false &&
+        player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
 
     fun setPlaying(enabled: Boolean) {
         playing = enabled
@@ -301,6 +388,7 @@ internal fun ProjectPreview(
         player.playWhenReady = enabled && dragging == null &&
             (musicPlayer == null || musicPlayer.isPlaying || musicPlayer.playerError != null)
         if (!enabled) {
+            voiceover.finish()
             videoSync.reset()
             setVideoSpeed(1f)
             val at = SystemClock.elapsedRealtime()
@@ -316,7 +404,8 @@ internal fun ProjectPreview(
         audio.playWhenReady = playing && dragging == null
     }
 
-    fun seekProject(projectMs: Long) {
+    fun seekProject(projectMs: Long, keepRecordingRequest: Boolean = false) {
+        if (!keepRecordingRequest) voiceover.finish()
         videoSync.reset()
         setVideoSpeed(1f)
         val lengths = lengthsOf(inPlayer.map { it.clip })
@@ -330,6 +419,13 @@ internal fun ProjectPreview(
         shown = target
         onClockNow(target, playing && dragging == null)
     }
+    SideEffect {
+        voiceover.startPlayback = {
+            if (!playing && shownTotal > 0 && shown >= shownTotal) seekProject(0L, keepRecordingRequest = true)
+            setPlaying(true)
+        }
+    }
+    LaunchedEffect(musicPlayer, mutedForRecording) { musicPlayer?.volume = if (mutedForRecording) 0f else 1f }
 
     LaunchedEffect(musicPlayer) {
         videoSync.reset()
@@ -362,15 +458,35 @@ internal fun ProjectPreview(
 
     DisposableEffect(player) {
         var joinAt = 0L
+        var joinIndex = C.INDEX_UNSET
         val listener = object : Player.Listener {
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 current = player.currentMediaItemIndex
-                player.volume = if (inPlayer.getOrNull(current)?.clip?.muteSource == true) 0f
+                player.volume = if (recordMuteNow || inPlayer.getOrNull(current)?.clip?.muteSource == true) 0f
                     else videoVolumeNow.toFloat().coerceIn(0f, 1f)
                 preloadAt(current)
                 photo.shown = null
                 joinAt = SystemClock.elapsedRealtime()
-                vm.log("предпросмотр: стык ${player.currentMediaItemIndex + 1} из ${inPlayer.size}")
+                joinIndex = current
+                inPlayer.getOrNull(current)?.let { piece ->
+                    val source = when {
+                        piece.offline -> "сохранённый кадр"
+                        piece.coloured -> "цветная копия"
+                        !piece.file.isOnPhone -> "камера"
+                        piece.playbackUri == piece.file.localUri -> "локальный оригинал"
+                        else -> "обычная копия"
+                    }
+                    vm.log("предпросмотр: стык ${current + 1} из ${inPlayer.size}, ${piece.file.name} ${piece.clip.fromMs}–${piece.clip.toMs}, $source")
+                }
+            }
+
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                if (clipAudioAudible()) setVideoSpeed(1f)
+            }
+
+            override fun onVideoSizeChanged(size: androidx.media3.common.VideoSize) {
+                videoAspect = if (size.width > 0 && size.height > 0)
+                    size.width * size.pixelWidthHeightRatio / size.height else null
             }
 
             // A picture the phone cannot read must not stop the film: the piece is passed over and the rest plays on.
@@ -407,8 +523,9 @@ internal fun ProjectPreview(
                 surface: Any,
                 renderTimeMs: Long,
             ) {
-                if (joinAt > 0L) {
-                    vm.log("предпросмотр: первый кадр после стыка через ${SystemClock.elapsedRealtime() - joinAt} мс")
+                if (joinAt > 0L && joinIndex == eventTime.windowIndex) {
+                    vm.log("предпросмотр: первый кадр после стыка через ${(renderTimeMs - joinAt).coerceAtLeast(0L)} мс")
+                    joinAt = 0L
                 }
             }
 
@@ -445,8 +562,8 @@ internal fun ProjectPreview(
     }
     // The video's own sound: the project's slider always controls it, with or without a track. (Without music the
     // slider used to fall back to 1.0, so moving it changed the saved project and nothing that was heard.)
-    LaunchedEffect(player, videoVolume, current, signature) {
-        player.volume = if (inPlayer.getOrNull(player.currentMediaItemIndex)?.clip?.muteSource == true) 0f
+    LaunchedEffect(player, videoVolume, current, signature, mutedForRecording) {
+        player.volume = if (mutedForRecording || inPlayer.getOrNull(player.currentMediaItemIndex)?.clip?.muteSource == true) 0f
             else videoVolume.toFloat().coerceIn(0f, 1f)
     }
     // The playlist follows the pieces: one item per piece, cut at its range. DefaultMediaSourceFactory honours the
@@ -464,7 +581,7 @@ internal fun ProjectPreview(
             // The playlist signature keeps an old item from comparing equal to its replacement when a rebuild keeps
             // the same card (moving a card changes indices, adding one shifts them), so releasing the old is safe.
             val id = "piece-${signature.hashCode()}-${piece.at.index}"
-            if (!piece.offline) mediaItem(vm, piece.clip, piece.file, id)
+            if (!piece.offline) mediaItem(piece, id)
             else MediaItem.Builder()
                 .setMediaId(id)
                 .setUri(vm.offlineStill(piece.file, piece.clip.fromMs))
@@ -495,7 +612,7 @@ internal fun ProjectPreview(
         player.playWhenReady = false
         inPlayer.clear()
         inPlayer.addAll(items)
-        player.volume = if (items.getOrNull(startAt)?.clip?.muteSource == true) 0f
+        player.volume = if (recordMuteNow || items.getOrNull(startAt)?.clip?.muteSource == true) 0f
             else videoVolume.toFloat().coerceIn(0f, 1f)
         if (sources.isEmpty()) player.clearMediaItems() else player.setMediaSources(sources, startAt, position)
         if (oldMedia.isNotEmpty()) preload.removeMediaItems(oldMedia)
@@ -512,6 +629,7 @@ internal fun ProjectPreview(
             val at = SystemClock.elapsedRealtime()
             val musicAt = musicPlayer?.takeIf { it.playerError == null }?.currentPosition
             val musicRunning = musicAt != null && musicPlayer?.isPlaying == true
+            voiceover.updateClock(musicAt ?: pictureAt, playing && if (musicAt != null) musicRunning else player.isPlaying)
             heard.told(musicAt, at, musicRunning)
             if (dragging == null && (playing || musicAt != null || now.isNotEmpty() && shown <= totalMs)) {
                 shown = (musicAt ?: pictureAt).coerceIn(0L, shownTotal)
@@ -524,7 +642,7 @@ internal fun ProjectPreview(
             val syncAt = musicAt?.takeIf {
                 playing && dragging == null && musicRunning && player.isPlaying && lengths.isNotEmpty() && it < totalMs
             }
-            val correction = videoSync.update(pictureAt, syncAt, at, player.playbackParameters.speed)
+            val correction = videoSync.update(pictureAt, syncAt, at, player.playbackParameters.speed, clipAudioAudible())
             setVideoSpeed(correction.speed)
             correction.seekToMs?.let { target ->
                 val (index, pos) = seekPoint(lengths, target)
@@ -561,19 +679,93 @@ internal fun ProjectPreview(
     }
 
     Column(Modifier.fillMaxWidth()) {
-        if (clips.isNotEmpty()) Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(Color.Black)) {
-            AndroidView(
-                factory = { ctx -> PlayerView(ctx).apply { useController = false; setKeepContentOnPlayerReset(true) } },
-                update = { view -> if (view.player !== player) view.player = player },
-                onRelease = { it.player = null },
-                modifier = Modifier.fillMaxSize(),
-            )
-            // A photo is a picture of its own, not a frame of video: it is drawn over the black the video surface
-            // leaves. The player clears it when another piece starts, so what stands here is never the last one's.
-            val decoded = remember(photo.shown) { photo.shown?.asImageBitmap() }
-            val piece = inPlayer.getOrNull(current)
-            if (decoded != null) {
-                Image(decoded, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+        if (shownTotal > 0L || captions.isNotEmpty() || captionDraft != null || voiceover.recording)
+            BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        val maxPreview = (LocalConfiguration.current.screenHeightDp * 0.40f).dp
+        val (frameWidth, frameHeight) = frame.size()
+        val aspect = frameWidth.toFloat() / frameHeight
+        val height = minOf(maxWidth / aspect, maxPreview)
+        val piece = inPlayer.getOrNull(current)?.takeIf {
+            it.clip.file != Multicam.GAP_FILE && (audioEndMs <= totalMs || shown < totalMs)
+        }
+        val solid = piece?.clip?.file?.let(ProjectSolid::colour)
+        val decoded = photo.shown.takeIf { piece?.clip?.role == ProjectClip.Role.STILL }
+        val inputAspect = decoded?.let { it.width.toFloat() / it.height }
+            ?: videoAspect.takeIf { piece?.clip?.role != ProjectClip.Role.STILL && piece?.offline == false }
+            ?: piece?.file?.let { file ->
+                val w = file.width ?: return@let null
+                val h = file.height ?: return@let null
+                if (w > 0 && h > 0) w.toFloat() / h else null
+            } ?: aspect
+        val framing = framingDraft ?: piece?.let { items.getOrNull(current)?.clip?.framing } ?: ClipFraming()
+        val fit = framing.fit ?: frame.fit
+        val placement = framePlacement(inputAspect, aspect, fit, framing.x, framing.y)
+        val texture = frame.fit == FrameFit.FILL || clips.any { it.value.framing.fit == FrameFit.FILL } || framingDraft != null
+        val moveNow by rememberUpdatedState(onReframe)
+        val frameNow by rememberUpdatedState(framing)
+        val placementNow by rememberUpdatedState(placement)
+        val drag = if (framingDraft != null && fit == FrameFit.FILL) Modifier.pointerInput(Unit) {
+            detectDragGestures { change, distance ->
+                change.consume()
+                val room = placementNow
+                val active = frameNow
+                val x = if (room.roomX == 0f) active.x else active.x + distance.x / (size.width * room.roomX)
+                val y = if (room.roomY == 0f) active.y else active.y + distance.y / (size.height * room.roomY)
+                moveNow(active.copy(x = x.coerceIn(-1f, 1f), y = y.coerceIn(-1f, 1f)))
+            }
+        } else Modifier
+        val fill = fit == FrameFit.FILL
+        val enlarged = if (fill) Modifier.graphicsLayer {
+            // The texture fills its layout before we restore the source proportions. Round outwards by one pixel
+            // on each edge so a fractional transform cannot expose the canvas at the crop boundary.
+            scaleX = placement.width + 2f / size.width.coerceAtLeast(1f)
+            scaleY = placement.height + 2f / size.height.coerceAtLeast(1f)
+            translationX = size.width * placement.x
+            translationY = size.height * placement.y
+        } else Modifier
+        Box(Modifier.size(height * aspect, height).clipToBounds().background(Color(backgroundColour)).then(drag)) {
+            key(colourEnabled, texture) {
+                AndroidView(
+                    factory = { ctx ->
+                        val view = if (texture) LayoutInflater.from(ctx).inflate(R.layout.picker_video_preview, null) as PlayerView
+                            else PlayerView(ctx)
+                        view.apply { useController = false; setKeepContentOnPlayerReset(true) }
+                    },
+                    update = { view ->
+                        if (view.player !== player) view.player = player
+                        view.resizeMode = if (fill) AspectRatioFrameLayout.RESIZE_MODE_FILL else AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        view.setShutterBackgroundColor(backgroundColour)
+                        view.setBackgroundColor(backgroundColour)
+                    },
+                    onRelease = { it.player = null },
+                    modifier = Modifier.fillMaxSize().then(if (texture) enlarged else Modifier),
+                )
+            }
+            if (piece == null || solid != null) {
+                Box(Modifier.matchParentSize().background(Color(solid ?: backgroundColour)))
+            } else if (decoded != null) {
+                val look = piece?.let { photoLooks[it.file.name] }
+                if (look != null && !look.isPlain(false)) {
+                    val bitmap = remember(decoded) {
+                        if (decoded.config == Bitmap.Config.HARDWARE) decoded.copy(Bitmap.Config.ARGB_8888, false) else decoded
+                    }
+                    val steps = remember(bitmap, look) { PhotoSteps.forSaving(look, bitmap) }
+                    key(steps) {
+                        val warp = if (fill) Modifier.graphicsLayer {
+                            val zoom = maxOf(placement.width, placement.height)
+                            scaleX = zoom
+                            scaleY = zoom
+                            translationX = size.width * placement.x
+                            translationY = size.height * placement.y
+                        } else Modifier
+                        StillFrame(bitmap, steps, 0L, 1f, androidx.compose.ui.geometry.Offset.Zero,
+                            Modifier.fillMaxSize().then(warp), backgroundColour = backgroundColour)
+                    }
+                } else {
+                    val bitmap = remember(decoded) { decoded.asImageBitmap() }
+                    Image(bitmap, null, Modifier.fillMaxSize().then(enlarged),
+                        contentScale = if (fill) ContentScale.FillBounds else ContentScale.Fit)
+                }
             } else {
                 // Until it comes, the piece's own card picture stands in (it is already on the phone): a full photo
                 // over the camera's Wi-Fi takes a moment.
@@ -585,7 +777,11 @@ internal fun ProjectPreview(
                     }
                 }
                 val stand = cached
-                if (stand != null) Image(stand, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                if (stand != null) Image(stand, null, Modifier.fillMaxSize().then(enlarged),
+                    contentScale = if (fill) ContentScale.FillBounds else ContentScale.Fit)
+            }
+            if (captions.isNotEmpty() || captionDraft != null) {
+                CaptionPicture(captions, { shown }, captionDraft, onMoveCaption, aspect, Modifier.matchParentSize())
             }
             // A piece out of reach says so over its frame: the camera is away, or this file is not on its card now.
             if (piece?.offline == true) {
@@ -599,12 +795,14 @@ internal fun ProjectPreview(
                     fontSize = 12.sp,
                 )
             }
+            if (voiceover.recording) VoiceoverMeter(voiceover, Modifier.align(Alignment.TopStart).padding(10.dp))
+        }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = {
                 if (!playing && shownTotal > 0L && shown >= shownTotal) seekProject(0L)
                 setPlaying(!playing)
-            }, enabled = clips.isNotEmpty() || musicPlayer != null) {
+            }, enabled = framingDraft == null && (clips.isNotEmpty() || musicPlayer != null)) {
                 Icon(
                     if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                     if (playing) tr("Пауза", "Pause") else tr("Играть", "Play"),
@@ -632,6 +830,7 @@ internal fun ProjectPreview(
                     }
                 },
                 valueRange = 0f..maxOf(shownTotal, 1L).toFloat(),
+                enabled = framingDraft == null,
                 modifier = Modifier.weight(1f),
             )
             Text(
@@ -639,6 +838,9 @@ internal fun ProjectPreview(
                 Modifier.padding(start = 8.dp),
                 fontSize = 12.sp,
             )
+            if (onOpenFraming != null && framingDraft == null) IconButton(onOpenFraming, Modifier.size(40.dp)) {
+                Icon(Icons.Filled.Crop, tr("Кадрирование", "Framing"))
+            }
         }
         if (audioFailed || playing && audioBuffering) {
             Text(
@@ -649,5 +851,22 @@ internal fun ProjectPreview(
                 color = if (audioFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+    }
+}
+
+@Composable
+private fun VoiceoverMeter(voiceover: ProjectVoiceover, modifier: Modifier) {
+    var level by remember { mutableStateOf(0f) }
+    LaunchedEffect(voiceover) {
+        while (true) {
+            level = maxOf(voiceover.inputLevel(), level * 0.65f)
+            delay(45L)
+        }
+    }
+    Box(modifier.size(32.dp).background(Color(0xCC181818), RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
+        Icon(Icons.Filled.Mic, tr("Микрофон", "Microphone"), Modifier.size(24.dp), tint = Color(0xFFFF5252))
+        Icon(Icons.Filled.Mic, null, Modifier.size(24.dp).drawWithContent {
+            clipRect(top = size.height * (1f - level)) { this@drawWithContent.drawContent() }
+        }, tint = Color(0xFF53E483))
     }
 }

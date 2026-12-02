@@ -117,6 +117,15 @@ class ProjectDragTest {
     }
 
     @Test
+    fun `audible camera sound prevents rate changes and catch up seeks`() {
+        val sync = PreviewVideoSync()
+        assertEquals(PreviewVideoSync.Correction(1.04f), sync.update(1_000, 2_000, 0, 1f))
+        assertEquals(PreviewVideoSync.Correction(), sync.update(1_100, 2_100, 600, 1.04f, audibleClipAudio = true))
+        assertEquals(PreviewVideoSync.Correction(), sync.update(1_800, 2_800, 1_300, 1f, audibleClipAudio = true))
+        assertEquals(PreviewVideoSync.Correction(1.04f), sync.update(1_900, 2_900, 1_400, 1f))
+    }
+
+    @Test
     fun `the preview's clock counts every piece before the one playing`() {
         val lengths = listOf(3000L, 5000L, 2000L)
         assertEquals(1200L, clockAt(lengths, 0, 1200L))

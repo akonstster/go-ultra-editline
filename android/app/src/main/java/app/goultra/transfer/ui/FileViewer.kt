@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -66,9 +67,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Format
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.PlayerView
@@ -230,6 +234,16 @@ private fun FilePage(
             }
         }
     }
+    if (file.kind == MediaKind.AUDIO) {
+        when (addedFileAvailable) {
+            true -> AudioFilePage(file, active && !vm.inBackground, onClose)
+            false -> MissingAddedFile(file.name, { vm.removeAdded(listOf(file)); onClose() }, onClose)
+            null -> Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Color.White)
+            }
+        }
+        return
+    }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         val clip = vm.liveClipOf(file)
         val localState by key(file.name, vm.coverVersion) {
@@ -330,7 +344,7 @@ private fun FilePage(
             )
             isVideo -> VideoPreview(
                 vm, file, pieces, edited != null, ::edit, active, onLock, { colouring = it }, topBar, saveButton,
-                full = full, landscapeFile = landscapeFile, onOverlay = { videoOverlay = it }, initialEditAt = initialEditAt,
+                full = full, onOverlay = { videoOverlay = it }, initialEditAt = initialEditAt,
             ) { ms ->
                 // A camera file plays its light copy (.lrv), which may end a little before the file clips are cut
                 // from: never cut the pieces shorter than the listed whole seconds.
@@ -480,6 +494,59 @@ private fun FilePage(
         }
         if (choose) SaveDialog(vm, file, pieces, onDismiss = { choose = false }, onStarted = { choose = false; onClose() })
         if (choosePhoto) PhotoSaveDialog(vm, file, photo, onDismiss = { choosePhoto = false }, onStarted = { choosePhoto = false; onClose() })
+    }
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@Composable
+private fun AudioFilePage(file: CameraFile, active: Boolean, onClose: () -> Unit) {
+    val context = LocalContext.current
+    val uri = file.localUri ?: file.uri
+    val player = remember(uri) {
+        ExoPlayer.Builder(context).build().apply {
+            setAudioAttributes(androidx.media3.common.AudioAttributes.DEFAULT, true)
+            setMediaItem(MediaItem.fromUri(uri))
+        }
+    }
+    var failed by remember(uri) { mutableStateOf(false) }
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                failed = true
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+    LaunchedEffect(player, active) {
+        if (active) {
+            if (player.playbackState == Player.STATE_IDLE && !failed) player.prepare()
+            player.play()
+        } else player.pause()
+    }
+    Box(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+        AndroidView(
+            factory = { ctx -> PlayerView(ctx).apply {
+                controllerShowTimeoutMs = 0
+                controllerHideOnTouch = false
+                setShowPreviousButton(false)
+                setShowNextButton(false)
+            } },
+            update = { it.player = player; it.showController() },
+            onRelease = { it.player = null },
+            modifier = Modifier.fillMaxSize(),
+        )
+        Row(Modifier.align(Alignment.TopCenter).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClose) { Icon(Icons.Filled.Close, tr("Закрыть", "Close"), tint = Color.White) }
+            Icon(Icons.Filled.MusicNote, null, Modifier.padding(end = 8.dp).size(24.dp), tint = Color.White)
+            Text(file.name, Modifier.weight(1f).padding(end = 16.dp), color = Color.White,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        if (failed) Text(tr("Предпросмотр недоступен", "Preview unavailable"), color = Color.White,
+            modifier = Modifier.align(Alignment.Center).padding(top = 120.dp))
     }
 }
 
@@ -754,7 +821,6 @@ private fun VideoPreview(
     topBar: androidx.compose.ui.unit.Dp,
     saveButton: (@Composable () -> Unit)?,
     full: Boolean,
-    landscapeFile: Boolean?,
     onOverlay: (Boolean) -> Unit,
     initialEditAt: Long?,
     onDuration: (Long) -> Unit,
@@ -808,8 +874,8 @@ private fun VideoPreview(
     val bypassNow by rememberUpdatedState(bypass)
     var paused by remember(file.uri) { mutableStateOf(!active || editing) }
     var sourceLines by remember(file.uri) { mutableIntStateOf(knownLines ?: 0) } // the video's short side
-    // Whether the frame is wider than tall; only needed when the file's own size is missing (the player reports it).
-    var videoLandscape by remember(file.uri) { mutableStateOf<Boolean?>(null) }
+    val playbackUrl = vm.previewUrl(file)
+    var videoLandscape by remember(file.uri, playbackUrl) { mutableStateOf(false) }
     var seeks by remember(file.uri) { mutableIntStateOf(0) } // jumps of the position: a paused still is taken again
     val previewLines = PLAY_SIZES[level].takeIf { sourceLines > it }
     val light = !paused && level == PLAY_SIZES.lastIndex
@@ -825,8 +891,15 @@ private fun VideoPreview(
         android.widget.Toast.makeText(context, tr("Цвет на этом телефоне не показывается", "Colour can't be shown on this phone"), android.widget.Toast.LENGTH_LONG).show()
     }
     // Re-created when the preview URL changes: a video whose .lrv is missing plays the file itself from then on.
-    val player = remember(file.uri, effects, vm.previewUrl(file)) {
+    val player = remember(file.uri, effects, playbackUrl) {
         ExoPlayer.Builder(context).build().apply {
+            addAnalyticsListener(object : AnalyticsListener {
+                override fun onVideoInputFormatChanged(eventTime: AnalyticsListener.EventTime, format: Format,
+                                                       decoderReuseEvaluation: DecoderReuseEvaluation?) {
+                    isLandscape(format.width, format.height, format.rotationDegrees, format.pixelWidthHeightRatio)
+                        ?.let { videoLandscape = it }
+                }
+            })
             if (effects) setVideoEffects(colorEffects(liveLut, matrix, sharpen, filmLook, stripes, previewLines, 0))
             addListener(object : Player.Listener {
                 override fun onRenderedFirstFrame() { firstFrame[0] = true }
@@ -838,7 +911,6 @@ private fun VideoPreview(
                 override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
                     if (videoSize.width > 0 && videoSize.height > 0) {
                         sourceLines = minOf(videoSize.width, videoSize.height)
-                        videoLandscape = videoSize.width > videoSize.height
                     }
                 }
                 override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
@@ -895,7 +967,7 @@ private fun VideoPreview(
     }
     // Full screen: a landscape video is turned 90° (the app is locked to portrait), a portrait one is left alone. The
     // player's own effect does it, so the SurfaceView, its layers and the zoom stay as they are.
-    val rotation = if (full && (landscapeFile ?: videoLandscape ?: false)) 90 else 0
+    val rotation = if (full && videoLandscape) 90 else 0
     val rotationNow by rememberUpdatedState(rotation) // the gesture block is set up once — read it live there
     // The LUT, the stripes or the preview size changed: the effects again (not right after the player got them at its
     // start). After an error the player starts again with them.
@@ -1038,8 +1110,8 @@ private fun VideoPreview(
     }
     var filmPos by remember(player) { mutableLongStateOf(player.currentPosition) }
     var filmScrubbing by remember(player, highlightsOpen) { mutableStateOf(false) }
+    val filmScrub = remember(player) { EditorScrub(player) }
     fun seekInFilm(at: Long) {
-        player.pause()
         filmPos = at
         player.seekTo(at)
     }
@@ -1050,6 +1122,7 @@ private fun VideoPreview(
                 val pos = player.currentPosition
                 val i = pieces.indexOfFirst { pos < it.endMs!! }
                 if (player.playWhenReady && i < 0) {
+                    player.pause()
                     seekInFilm(pieces.first().startMs)
                     current = 0
                 } else if (player.playWhenReady && pos < pieces[i].startMs - SKIP_SLACK_MS) {
@@ -1090,7 +1163,6 @@ private fun VideoPreview(
         commit(listOf(Highlight(0, end)), 0)
         film = true
         editing = true
-        player.pause()
     }
     var askTrim by remember(file.uri) { mutableStateOf(false) }
     if (askTrim) {
@@ -1107,7 +1179,7 @@ private fun VideoPreview(
             },
             confirmButton = { TextButton({ askTrim = false; trimWhole() }) { Text(tr("Заменить", "Replace")) } },
             dismissButton = {
-                TextButton({ askTrim = false; film = true; editing = true; player.pause() }) { Text(tr("Оставить куски", "Keep pieces")) }
+                TextButton({ askTrim = false; film = true; editing = true }) { Text(tr("Оставить куски", "Keep pieces")) }
             },
         )
     }
@@ -1285,9 +1357,9 @@ private fun VideoPreview(
                             }
                         },
                         onScrub = {
-                            if (!filmScrubbing) player.pause()
                             filmScrubbing = true
                             filmPos = it
+                            filmScrub.preview(it)
                         },
                         onScrubFinished = {
                             if (filmScrubbing) seekInFilm(filmPos)
@@ -1298,8 +1370,7 @@ private fun VideoPreview(
                 }
                 FilmStrip(pieces, frames, current) { i ->
                     current = i
-                    player.seekTo(pieces[i].startMs)
-                    player.play()
+                    seekInFilm(pieces[i].startMs)
                 }
             }
             if (timelineEditorOpen) {
@@ -1324,14 +1395,14 @@ private fun VideoPreview(
                     },
                     onDelete = { i -> commit(pieces.filterIndexed { j, _ -> j != i }, null) },
                     onReset = { commit(null, null) },
-                    onDone = { initialSelectionPending = false; editing = false; player.pause() },
+                    onDone = { initialSelectionPending = false; editing = false },
                 )
             } else {
                 Row(
                     Modifier.fillMaxWidth().background(Color.Black).navigationBarsPadding().padding(horizontal = 8.dp),
                     horizontalArrangement = Arrangement.End,
                 ) {
-                    TextButton({ editing = true; player.pause() }) {
+                    TextButton({ editing = true }) {
                         Icon(Icons.Filled.Edit, null, Modifier.size(18.dp), tint = MARK_COLOR)
                         Spacer(Modifier.width(6.dp))
                         Text(tr("Править куски", "Edit pieces"), color = MARK_COLOR)
@@ -1391,7 +1462,11 @@ private fun videoShortSide(context: android.content.Context, uri: String?): Int 
 }
 
 /** Whether a picture is wider than tall (for the full-screen turn); null when its size is unknown. */
-internal fun isLandscape(w: Int?, h: Int?): Boolean? = if (w != null && h != null && w > 0 && h > 0) w > h else null
+internal fun isLandscape(w: Int?, h: Int?, rotation: Int = 0, pixelAspect: Float = 1f): Boolean? {
+    if (w == null || h == null || w <= 0 || h <= 0) return null
+    val displayWidth = w * pixelAspect
+    return if (rotation % 180 == 0) displayWidth > h else h > displayWidth
+}
 
 /** Preview sizes (lines), from the first choice to the lightest. */
 private val PLAY_SIZES = intArrayOf(1080, 720, 540)
@@ -1787,6 +1862,7 @@ private fun TimelineEditor(
     var stripGesture by remember { mutableStateOf(false) }
     var drag by remember { mutableStateOf<Highlight?>(null) } // the selected piece while a handle is dragged
     var deleting by remember(file.uri) { mutableStateOf<Highlight?>(null) }
+    val scrub = remember(player) { EditorScrub(player) }
     LaunchedEffect(player) {
         while (true) {
             if (!scrubbing && !stripGesture && drag == null && android.os.SystemClock.uptimeMillis() - touchedAt > 400) {
@@ -1796,10 +1872,9 @@ private fun TimelineEditor(
         }
     }
     fun seek(at: Long) {
-        player.pause()
-        pos = at
+        pos = at.coerceIn(0L, duration)
         touchedAt = android.os.SystemClock.uptimeMillis()
-        player.seekTo(at)
+        player.seekTo(pos)
     }
     val shown = if (drag != null && current in pieces.indices) pieces.toMutableList().also { it[current] = drag!! } else pieces
     val latestShown by rememberUpdatedState(shown)
@@ -1832,9 +1907,9 @@ private fun TimelineEditor(
                 }
             },
             onScrub = {
-                if (!scrubbing) player.pause()
                 scrubbing = true
                 pos = it
+                scrub.preview(it)
             },
             onScrubFinished = {
                 if (scrubbing) seek(pos)
@@ -1864,11 +1939,12 @@ private fun TimelineEditor(
         }
         Box(
             Modifier.fillMaxWidth().height(TIMELINE_HEIGHT).onSizeChanged { widthPx = it.width }
-                .pointerInput(Unit) {
+                .pointerInput(player, duration) {
                     detectTapGestures { o ->
                         if (pxPerMs <= 0f) return@detectTapGestures
                         val ms = pos + ((o.x - size.width / 2f) / pxPerMs).toLong()
                         latestSelect(latestShown.indexOfFirst { ms >= it.startMs && ms < it.endMs!! })
+                        seek(ms)
                     }
                 }
                 .pointerInput(player, widthPx, duration) {
@@ -1895,17 +1971,16 @@ private fun TimelineEditor(
                                         scrolling = true
                                         stripGesture = true
                                         stripPosition = pos.toDouble()
-                                        player.pause()
                                         distance - viewConfiguration.touchSlop * if (distance > 0f) 1f else -1f
                                     } else continue
                                     change.consume()
                                     stripPosition = (stripPosition - dx / pxPerMs).coerceIn(0.0, duration.toDouble())
                                     pos = stripPosition.roundToLong()
-                                    player.seekTo(pos)
+                                    scrub.preview(pos)
                                 }
                             } while (initial.changes.any { it.pressed })
                         } finally {
-                            if (scrolling) touchedAt = android.os.SystemClock.uptimeMillis()
+                            if (scrolling) seek(pos)
                             stripGesture = false
                         }
                     }
@@ -1970,17 +2045,19 @@ private fun TimelineEditor(
                                 IntOffset((cx + (ms - pos) * pxPerMs - handlePx / 2).roundToInt(), 0)
                             }
                             .size(HANDLE_WIDTH, TIMELINE_HEIGHT)
-                            .pointerInput(current, edge, pieces, keys, duration) {
+                            .pointerInput(player, current, edge, pieces, keys, duration) {
                                 var raw = 0f
                                 detectHorizontalDragGestures(
                                     onDragStart = {
                                         val p = pieces.getOrNull(current) ?: return@detectHorizontalDragGestures
                                         drag = p
                                         raw = (if (edge == Edge.START) p.startMs else p.endMs!!).toFloat()
-                                        player.pause()
                                     },
                                     onDragEnd = {
-                                        drag?.let { p -> onChange(current, p); pos = if (edge == Edge.START) p.startMs else p.endMs!! }
+                                        drag?.let { p ->
+                                            seek(if (edge == Edge.START) p.startMs else p.endMs!!)
+                                            onChange(current, p)
+                                        }
                                         drag = null
                                     },
                                     onDragCancel = { drag = null },
@@ -2002,7 +2079,7 @@ private fun TimelineEditor(
                                         (if (keys?.bFrames == true) keys.nearest(free, lo, after) else free).coerceIn(minOf(lo, after), after)
                                     }
                                     drag = if (edge == Edge.START) p.copy(startMs = moved) else p.copy(endMs = moved)
-                                    player.seekTo(moved)
+                                    scrub.preview(moved)
                                 }
                             },
                         contentAlignment = Alignment.Center,
@@ -2062,6 +2139,18 @@ private fun TimelineEditor(
 }
 
 private enum class Edge { START, END }
+
+/** Draw the cursor on every move and give the decoder time to show a frame between intermediate seeks. */
+private class EditorScrub(private val player: ExoPlayer) {
+    private var lastSeekAt = -75L
+
+    fun preview(positionMs: Long) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastSeekAt < 75L) return
+        lastSeekAt = now
+        player.seekTo(positionMs)
+    }
+}
 
 @Composable
 @kotlin.OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)

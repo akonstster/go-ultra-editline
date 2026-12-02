@@ -1,6 +1,7 @@
 package app.goultra.transfer.ui
 
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.opengl.EGL14
 import android.opengl.EGLConfig as EGLConfig14
 import android.opengl.GLES20
@@ -73,8 +74,13 @@ void main() {
  * [frame] in one go whenever a setting changes ([LiveEdits]); the picture is fitted into the view like the player's.
  */
 @OptIn(UnstableApi::class)
-private class StillRenderer(first: Bitmap, private val steps: List<ColorStep>, @Volatile var timeUs: Long, private val rotationDegrees: Int = 0) :
-    GLSurfaceView.Renderer {
+private class StillRenderer(
+    first: Bitmap,
+    private val steps: List<ColorStep>,
+    @Volatile var timeUs: Long,
+    private val rotationDegrees: Int,
+    @Volatile var backgroundColour: Int,
+) : GLSurfaceView.Renderer {
     /** The frame to show; a new one (after a seek) replaces the old in the same view. */
     @Volatile var next: Bitmap = first
     private var frame: Bitmap = first
@@ -153,10 +159,11 @@ private class StillRenderer(first: Bitmap, private val steps: List<ColorStep>, @
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             source = targets[target]
         }
-        // Fitted into the view, black around (as the player shows it). Turned, its width is the frame's height.
+        // Fit the frame inside the view and fill the uncovered area with the preview's background.
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glViewport(0, 0, viewW, viewH)
-        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        val background = backgroundColour
+        GLES20.glClearColor(Color.red(background) / 255f, Color.green(background) / 255f, Color.blue(background) / 255f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         val aspect = if (rotationDegrees != 0) frame.height.toFloat() / frame.width else frame.width.toFloat() / frame.height
         val (w, h) = if (aspect > viewW.toFloat() / viewH) viewW to Math.round(viewW / aspect) else Math.round(viewH * aspect) to viewH
@@ -264,8 +271,11 @@ private fun stepProgram(vertex: String, fragment: String) = GlProgram(vertex, fr
  * new frame comes (one view for the whole pause); zoomed and moved like the player's picture ([zoom], [shift]).
  */
 @Composable
-fun StillFrame(frame: Bitmap, steps: List<ColorStep>, timeUs: Long, zoom: Float, shift: Offset, modifier: Modifier = Modifier, rotationDegrees: Int = 0) {
-    val renderer = remember { StillRenderer(frame, steps, timeUs, rotationDegrees) }
+fun StillFrame(
+    frame: Bitmap, steps: List<ColorStep>, timeUs: Long, zoom: Float, shift: Offset,
+    modifier: Modifier = Modifier, rotationDegrees: Int = 0, backgroundColour: Int = Color.BLACK,
+) {
+    val renderer = remember { StillRenderer(frame, steps, timeUs, rotationDegrees, backgroundColour) }
     val view = remember { arrayOfNulls<GLSurfaceView>(1) }
     var settle by remember { mutableIntStateOf(0) }
     AndroidView(
@@ -280,9 +290,10 @@ fun StillFrame(frame: Bitmap, steps: List<ColorStep>, timeUs: Long, zoom: Float,
             }
         },
         update = { v ->
-            if (renderer.next !== frame || renderer.timeUs != timeUs) {
+            if (renderer.next !== frame || renderer.timeUs != timeUs || renderer.backgroundColour != backgroundColour) {
                 renderer.next = frame
                 renderer.timeUs = timeUs
+                renderer.backgroundColour = backgroundColour
                 v.requestRender()
             }
             v.scaleX = zoom

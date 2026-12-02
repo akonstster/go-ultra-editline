@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GO Ultra Transfer — Android video editor and Insta360 GO Ultra companion</title>
+<title>GO Ultra Editline — Android video editor and Insta360 GO Ultra companion</title>
 <meta name="description" content="Edit on Android with or without a camera. Synchronise multicam footage by sound, cut to the beat, mix audio and edit Insta360 GO Ultra footage.">
 <meta name="theme-color" content="#2B3A4E">
 <style>
@@ -50,6 +50,13 @@
   .shots figure { flex:0 0 220px; margin:0; scroll-snap-align:start; }
   .shots img { display:block; width:220px; height:auto; border-radius:14px; box-shadow:0 2px 8px rgba(0,0,0,.35); background:var(--card); }
   .shots figcaption { margin-top:8px; font-size:.85rem; color:var(--muted); text-align:center; }
+  .editor-shots { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:18px 14px; }
+  .editor-shots figure { margin:0; }
+  .editor-shots a { display:block; border-radius:14px; }
+  .editor-shots img { width:100%; }
+  @media (max-width:620px) {
+    .editor-shots { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  }
   [data-l] { display:none; }
   html[lang="en"] [data-l="en"], html[lang="ru"] [data-l="ru"] { display:revert; }
 </style>
@@ -62,14 +69,16 @@
     <button type="button" data-set="ru" aria-pressed="false">RU</button>
   </div>
   <div class="wrap">
-    <h1>GO Ultra Transfer</h1>
-    <p data-l="en">An Android video editor with multicam, beat detection and automatic montage. Edit files from your phone or connect an Insta360 GO Ultra. Open source, with no account, ads or cloud.</p>
-    <p data-l="ru">Видеоредактор для Android с мультикамом, поиском бита и автомонтажом. Монтируйте файлы с телефона или подключите Insta360 GO Ultra. Открытый код, без аккаунта, рекламы и облака.</p>
+    <h1>GO Ultra Editline</h1>
+    <p data-l="en">An Android video editor with multicam, beat detection and automatic montage. Edit files from your phone or connect an Insta360 GO Ultra. No account, ads or cloud.</p>
+    <p data-l="ru">Видеоредактор для Android с мультикамом, поиском бита и автомонтажом. Монтируйте файлы с телефона или подключите Insta360 GO Ultra. Без аккаунта, рекламы и облака.</p>
+    <p data-l="en">All features are free, including client work and monetized videos. No subscriptions or export quotas.</p>
+    <p data-l="ru">Все функции бесплатны, в том числе для клиентских и монетизируемых роликов. Без подписки и квот на экспорт.</p>
     <div class="buttons">
-      <a class="btn primary" href="https://github.com/akonstster/go-ultra-transfer/releases/latest">
+      <a class="btn primary" href="https://github.com/akonstster/go-ultra-editline/releases/latest">
         <span data-l="en">Download the APK</span><span data-l="ru">Скачать APK</span>
       </a>
-      <a class="btn ghost" href="https://github.com/akonstster/go-ultra-transfer">
+      <a class="btn ghost" href="https://github.com/akonstster/go-ultra-editline">
         <span data-l="en">Source code</span><span data-l="ru">Исходный код</span>
       </a>
     </div>
@@ -105,10 +114,47 @@
         <p data-l="ru">Соберите черновик по битам и музыкальным акцентам, затем поправьте планы вручную. Обрезайте и делите клипы, сводите несколько аудиофайлов с плавными переходами, отменяйте и возвращайте правки через историю.</p>
       </div>
     </div>
-    <a class="btn primary" href="https://github.com/akonstster/go-ultra-transfer/releases/tag/v0.18">
-      <span data-l="en">What's in 0.18</span><span data-l="ru">Что вошло в 0.18</span>
+    <a class="btn primary" href="https://github.com/akonstster/go-ultra-editline/releases/tag/v1.0.0">
+      <span data-l="en">What's new in 1.0.0</span><span data-l="ru">Что нового в 1.0.0</span>
     </a>
   </section>
+
+  <h2 data-l="en">Editor screenshots</h2>
+  <h2 data-l="ru">Скриншоты редактора</h2>
+  <div class="shots editor-shots">
+    <figure>
+      <a href="screenshots/photo_6_2026-12-02_19-09-38.jpg" aria-labelledby="editor-shot-6"><img src="screenshots/photo_6_2026-12-02_19-09-38.jpg" width="579" height="1280" loading="lazy" decoding="async" alt="Concert preview, a cutaway lane and the waveforms of three camera angles"></a>
+      <figcaption id="editor-shot-6"><span data-l="en">Multicam waveforms and cutaways</span><span data-l="ru">Мультикам, звуковые волны и перебивки</span></figcaption>
+    </figure>
+    <figure>
+      <a href="screenshots/photo_2_2026-12-02_19-09-38.jpg" aria-labelledby="editor-shot-2"><img src="screenshots/photo_2_2026-12-02_19-09-38.jpg" width="579" height="1280" loading="lazy" decoding="async" alt="Montage panel with scenario, editing pace and cutaway settings"></a>
+      <figcaption id="editor-shot-2"><span data-l="en">Automatic montage settings</span><span data-l="ru">Настройки автомонтажа</span></figcaption>
+    </figure>
+    <figure>
+      <a href="screenshots/photo_4_2026-12-02_19-09-38.jpg" aria-labelledby="editor-shot-4"><img src="screenshots/photo_4_2026-12-02_19-09-38.jpg" width="579" height="1280" loading="lazy" decoding="async" alt="Auto captions panel with the audio source, Whisper model and caption style"></a>
+      <figcaption id="editor-shot-4"><span data-l="en">On-device auto captions</span><span data-l="ru">Автосубтитры на устройстве</span></figcaption>
+    </figure>
+    <figure>
+      <a href="screenshots/photo_7_2026-12-02_19-09-38.jpg" aria-labelledby="editor-shot-7"><img src="screenshots/photo_7_2026-12-02_19-09-38.jpg" width="579" height="1280" loading="lazy" decoding="async" alt="Voiceover panel with microphone selection, input level and playback options"></a>
+      <figcaption id="editor-shot-7"><span data-l="en">Recording a voiceover</span><span data-l="ru">Запись дубляжа</span></figcaption>
+    </figure>
+    <figure>
+      <a href="screenshots/photo_8_2026-12-02_19-09-38.jpg" aria-labelledby="editor-shot-8"><img src="screenshots/photo_8_2026-12-02_19-09-38.jpg" width="579" height="1280" loading="lazy" decoding="async" alt="Multicam timeline with shot thumbnails, cut controls and the cutaway lane"></a>
+      <figcaption id="editor-shot-8"><span data-l="en">Timeline with cuts and cutaways</span><span data-l="ru">Таймлайн со склейками и перебивками</span></figcaption>
+    </figure>
+    <figure>
+      <a href="screenshots/photo_3_2026-12-02_19-09-38.jpg" aria-labelledby="editor-shot-3"><img src="screenshots/photo_3_2026-12-02_19-09-38.jpg" width="579" height="1280" loading="lazy" decoding="async" alt="Tempo panel with tap tempo, beat grid adjustments and a metronome switch"></a>
+      <figcaption id="editor-shot-3"><span data-l="en">Tempo, beat grid and metronome</span><span data-l="ru">Темп, сетка битов и метроном</span></figcaption>
+    </figure>
+    <figure>
+      <a href="screenshots/photo_1_2026-12-02_19-09-38.jpg" aria-labelledby="editor-shot-1"><img src="screenshots/photo_1_2026-12-02_19-09-38.jpg" width="579" height="1280" loading="lazy" decoding="async" alt="Project settings with aspect ratio, resolution, quality, framing and background color"></a>
+      <figcaption id="editor-shot-1"><span data-l="en">Project format and export settings</span><span data-l="ru">Формат проекта и параметры экспорта</span></figcaption>
+    </figure>
+    <figure>
+      <a href="screenshots/photo_5_2026-12-02_19-09-38.jpg" aria-labelledby="editor-shot-5"><img src="screenshots/photo_5_2026-12-02_19-09-38.jpg" width="579" height="1280" loading="lazy" decoding="async" alt="Solid clip dialog with color controls and a duration field"></a>
+      <figcaption id="editor-shot-5"><span data-l="en">Solid-color clips</span><span data-l="ru">Однотонные клипы</span></figcaption>
+    </figure>
+  </div>
 
   <h2 data-l="en">What you can make</h2>
   <h2 data-l="ru">Что можно смонтировать</h2>
@@ -208,8 +254,8 @@
       <li>Read-only: the alpha never changes camera settings and <strong>never deletes files</strong>;
         <code>.insv</code> (360) is saved as it is — open it in Insta360 Studio.</li>
       <li>How it works and how to send a camera profile:
-        <a href="https://github.com/akonstster/go-ultra-transfer/blob/main/docs/ALPHA-OTHER-CAMERAS.md"><code>docs/ALPHA-OTHER-CAMERAS.md</code></a>.
-        The alpha APK: <a href="https://github.com/akonstster/go-ultra-transfer/releases/tag/v0.17-alpha5">v0.17-alpha5</a>
+        <a href="https://github.com/akonstster/go-ultra-editline/blob/main/docs/ALPHA-OTHER-CAMERAS.md"><code>docs/ALPHA-OTHER-CAMERAS.md</code></a>.
+        The alpha APK: <a href="https://github.com/akonstster/go-ultra-editline/releases/tag/v0.17-alpha5">v0.17-alpha5</a>
         (a pre-release — the big “Download the APK” button above points to the stable build).</li>
     </ul>
     <ul data-l="ru">
@@ -222,14 +268,14 @@
       <li>Только чтение: альфа ничего не настраивает в камере и <strong>никогда не удаляет файлы</strong>;
         <code>.insv</code> (360) сохраняется как есть — откройте его в Insta360 Studio.</li>
       <li>Как это работает и как прислать профиль:
-        <a href="https://github.com/akonstster/go-ultra-transfer/blob/main/docs/ALPHA-OTHER-CAMERAS.md"><code>docs/ALPHA-OTHER-CAMERAS.md</code></a>.
-        APK альфы: <a href="https://github.com/akonstster/go-ultra-transfer/releases/tag/v0.17-alpha5">v0.17-alpha5</a>
+        <a href="https://github.com/akonstster/go-ultra-editline/blob/main/docs/ALPHA-OTHER-CAMERAS.md"><code>docs/ALPHA-OTHER-CAMERAS.md</code></a>.
+        APK альфы: <a href="https://github.com/akonstster/go-ultra-editline/releases/tag/v0.17-alpha5">v0.17-alpha5</a>
         (pre-release — большая кнопка «Скачать APK» выше ведёт на стабильную сборку).</li>
     </ul>
   </div>
 
-  <h2 data-l="en">Screenshots</h2>
-  <h2 data-l="ru">Скриншоты</h2>
+  <h2 data-l="en">Camera, files and settings</h2>
+  <h2 data-l="ru">Камера, файлы и настройки</h2>
   <div class="shots">
     <figure>
       <img src="screenshots/connect.jpg" width="579" height="1280" loading="lazy" alt="Connect screen with the setup steps and the VPN hint">
@@ -271,7 +317,7 @@
   <p data-l="ru">Для монтажа с телефона откройте <strong>«Проекты»</strong> или добавьте материалы через <strong>«Файлы»</strong>. Следующие шаги нужны для управления GO Ultra и работы с файлами на камере.</p>
   <div data-l="en">
     <ol>
-      <li>Download the APK from <a href="https://github.com/akonstster/go-ultra-transfer/releases/latest">Releases</a> and install it (you may need to allow installs from unknown sources).</li>
+      <li>Download the APK from <a href="https://github.com/akonstster/go-ultra-editline/releases/latest">Releases</a> and install it (you may need to allow installs from unknown sources).</li>
       <li>Switch the camera on with its button and put it next to the phone.</li>
       <li>Confirm the <strong>pairing</strong> — Android shows the request as a notification in the shade.</li>
       <li>Confirm the <strong>connection on the camera's screen</strong>.</li>
@@ -280,7 +326,7 @@
   </div>
   <div data-l="ru">
     <ol>
-      <li>Скачайте APK из раздела <a href="https://github.com/akonstster/go-ultra-transfer/releases/latest">Releases</a> и установите его (может понадобиться разрешить установку из неизвестных источников).</li>
+      <li>Скачайте APK из раздела <a href="https://github.com/akonstster/go-ultra-editline/releases/latest">Releases</a> и установите его (может понадобиться разрешить установку из неизвестных источников).</li>
       <li>Включите камеру кнопкой и положите рядом с телефоном.</li>
       <li>Подтвердите <strong>сопряжение</strong> — Android показывает запрос уведомлением в шторке.</li>
       <li>Подтвердите <strong>подключение на экране камеры</strong>.</li>
@@ -308,11 +354,11 @@
   <h2 data-l="en">For developers</h2>
   <h2 data-l="ru">Разработчикам</h2>
   <p data-l="en">The camera's protocol (Bluetooth, TCP 6666, HTTP) was reverse-engineered; the notes are in
-    <a href="https://github.com/akonstster/go-ultra-transfer/blob/main/docs/PROTOCOL.md"><code>docs/PROTOCOL.md</code></a>.
-    The app is MIT-licensed.</p>
+    <a href="https://github.com/akonstster/go-ultra-editline/blob/main/docs/PROTOCOL.md"><code>docs/PROTOCOL.md</code></a>.
+    The <a href="https://github.com/akonstster/go-ultra-editline/blob/main/LICENSE">project license</a> permits paid editing. Selling or commercially distributing the app, including modified versions, or incorporating its protected code into a commercial product requires prior written permission.</p>
   <p data-l="ru">Протокол камеры (Bluetooth, TCP 6666, HTTP) восстановлен обратной разработкой; заметки —
-    в <a href="https://github.com/akonstster/go-ultra-transfer/blob/main/docs/PROTOCOL.md"><code>docs/PROTOCOL.md</code></a>.
-    Лицензия приложения — MIT.</p>
+    в <a href="https://github.com/akonstster/go-ultra-editline/blob/main/docs/PROTOCOL.md"><code>docs/PROTOCOL.md</code></a>.
+    <a href="https://github.com/akonstster/go-ultra-editline/blob/main/LICENSE">Лицензия проекта</a> разрешает платный монтаж. Продажа и коммерческое распространение программы, в том числе изменённых версий, и включение её защищённого кода в коммерческий продукт требуют предварительного письменного разрешения автора.</p>
 
 </main>
 

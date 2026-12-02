@@ -226,9 +226,14 @@ object ClipAudio {
                 if (o >= 0) {
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
                     if (info.size > 0) {
-                        val pcm = codec.getOutputBuffer(o)!!.order(ByteOrder.nativeOrder()).asShortBuffer()
+                        val output = checkNotNull(codec.getOutputBuffer(o))
+                        // MediaCodec may already position this buffer at BufferInfo.offset.
+                        // Slice the byte range once before viewing it as PCM frames.
+                        output.clear()
+                        output.position(info.offset)
+                        output.limit(info.offset + info.size)
+                        val pcm = output.order(ByteOrder.nativeOrder()).asShortBuffer()
                         val data = ShortArray(info.size / 2)
-                        pcm.position(info.offset / 2)
                         pcm.get(data)
                         codec.releaseOutputBuffer(o, false)
                         lastFrame = Math.round(info.presentationTimeUs * rate / 1_000_000.0)

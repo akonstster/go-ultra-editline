@@ -12,9 +12,13 @@ import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 import androidx.media3.effect.RgbMatrix
 import app.goultra.transfer.camera.ColorMath
+import app.goultra.transfer.camera.ClipFraming
 import app.goultra.transfer.camera.CubeLut
+import app.goultra.transfer.camera.FrameFit
+import app.goultra.transfer.camera.FramePlacement
 import app.goultra.transfer.camera.FilmMath
 import app.goultra.transfer.camera.Look
+import app.goultra.transfer.camera.framePlacement
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.update
 
@@ -25,6 +29,64 @@ varying vec2 vTexSamplingCoord;
 void main() {
   gl_Position = aFramePosition;
   vTexSamplingCoord = vec2(aFramePosition.x * 0.5 + 0.5, aFramePosition.y * 0.5 + 0.5);
+}
+"""
+
+@OptIn(UnstableApi::class)
+internal class ProjectCanvasEffect(
+    private val width: Int,
+    private val height: Int,
+    private val colour: Int,
+    private val stretch: Boolean,
+    private val framing: ClipFraming,
+    private val defaultFit: FrameFit,
+) : GlEffect {
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
+        object : BaseGlShaderProgram(useHdr, 1) {
+            private val program = GlProgram(VERTEX, PROJECT_CANVAS_FRAGMENT).apply {
+                setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
+                setFloatsUniform("uBackground", floatArrayOf(
+                    ((colour ushr 16) and 255) / 255f, ((colour ushr 8) and 255) / 255f, (colour and 255) / 255f,
+                ))
+            }
+
+            override fun configure(inputWidth: Int, inputHeight: Int): Size {
+                val placement = if (stretch) FramePlacement(1f, 1f, 0f, 0f) else framePlacement(
+                    inputWidth.toFloat() / inputHeight, width.toFloat() / height,
+                    framing.fit ?: defaultFit, framing.x, framing.y)
+                program.setFloatsUniform("uFit", floatArrayOf(placement.width, placement.height))
+                program.setFloatsUniform("uOffset", floatArrayOf(placement.x, -placement.y))
+                return Size(width, height)
+            }
+
+            override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+                program.use()
+                program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+                program.bindAttributesAndUniforms()
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            }
+
+            override fun release() {
+                try { super.release() } finally { program.delete() }
+            }
+        }
+}
+
+private const val PROJECT_CANVAS_FRAGMENT = """#version 100
+precision highp float;
+uniform sampler2D uTexSampler;
+uniform vec2 uFit;
+uniform vec2 uOffset;
+uniform vec3 uBackground;
+varying vec2 vTexSamplingCoord;
+void main() {
+  vec2 source = (vTexSamplingCoord - 0.5 - uOffset) / uFit + 0.5;
+  if (any(lessThan(source, vec2(0.0))) || any(greaterThan(source, vec2(1.0)))) {
+    gl_FragColor = vec4(uBackground, 1.0);
+  } else {
+    vec4 pixel = texture2D(uTexSampler, source);
+    gl_FragColor = vec4(pixel.rgb + uBackground * (1.0 - pixel.a), 1.0);
+  }
 }
 """
 

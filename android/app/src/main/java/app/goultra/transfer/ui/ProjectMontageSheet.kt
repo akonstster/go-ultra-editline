@@ -2,6 +2,7 @@ package app.goultra.transfer.ui
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -11,10 +12,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -33,31 +37,78 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import app.goultra.transfer.camera.BeatGrid
+import app.goultra.transfer.camera.CutawayMode
 import app.goultra.transfer.camera.Dynamics
 import app.goultra.transfer.camera.Project
+import app.goultra.transfer.camera.MulticamGroup
+import app.goultra.transfer.camera.Montage
 import app.goultra.transfer.camera.Scenario
+
+@Composable
+private fun CustomMontageDialog(initial: Montage.Custom, multicam: Boolean, onDismiss: () -> Unit,
+                                onApply: (Montage.Custom) -> Unit) {
+    var draft by remember(initial) { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Настроить свой монтаж", "Custom montage settings")) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(tr("Длина плана", "Shot length"))
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (seconds in listOf(0, 1, 2, 3, 5, 8)) {
+                        FilterChip(draft.shotMs == seconds * 1_000L, { draft = draft.copy(shotMs = seconds * 1_000L) },
+                            label = { Text(if (seconds == 0) tr("Авто", "Auto") else tr("%s с", "%s s").format(seconds)) })
+                    }
+                }
+                Text(tr("Привязка склеек", "Cut alignment"))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(draft.snapToBeat, { draft = draft.copy(snapToBeat = true) },
+                        label = { Text(tr("По битам", "By beat")) })
+                    FilterChip(!draft.snapToBeat, { draft = draft.copy(snapToBeat = false) },
+                        label = { Text(tr("По времени", "By time")) })
+                }
+                if (multicam) {
+                    Text(tr("Смена ракурсов", "Angle changes"))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(draft.alternateOften, { draft = draft.copy(alternateOften = true) },
+                            label = { Text(tr("Чаще", "More often")) })
+                        FilterChip(!draft.alternateOften, { draft = draft.copy(alternateOften = false) },
+                            label = { Text(tr("Реже", "Less often")) })
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton({ onApply(draft) }) { Text(tr("Применить", "Apply")) } },
+        dismissButton = { TextButton(onDismiss) { Text(tr("Отмена", "Cancel")) } },
+    )
+}
 
 /** The auto montage's own sheet: what kind of film it is, how it is paced, and one button that cuts the material. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun MontageSheet(vm: CameraController, project: Project, onDismiss: () -> Unit) {
+internal fun MontageSheet(vm: CameraController, project: Project, groupId: String?, onDismiss: () -> Unit) {
     val blocked = project.baseFile != null || project.covers.isNotEmpty()
-    val empty = project.clips.isEmpty()
+    val empty = if (groupId == null) project.clips.none { !MulticamGroup.isCard(it.file) } else project.clips.isEmpty()
     val running = vm.montageRunning
-    val music = project.audioClips.map { it.source }
+    val soundtrack = project.audioClips.filter { groupId != null || !MulticamGroup.isMaster(it.id) }
+    val music = soundtrack.map { it.source }
     val gridReady = music.any { it.beats.isNotEmpty() }
     val unsure = music.any { it.beats.isNotEmpty() && it.gridConfidence < 0.20 && it.gridVersion >= BeatGrid.ANALYSIS_VERSION }
-    val musicFailed = music.any { it.uri in vm.musicFailed }
-    val musicPending = music.any { it.uri in vm.musicAnalysing || it.lengthMs <= 0L } || musicFailed
-    val targetMs = project.audioEndMs
+    val usesAnalysis = Montage.usesMusicalTiming(project.scenario, project.customMontage)
+    val musicFailed = music.any { it.uri in vm.musicFailed && (usesAnalysis || it.lengthMs <= 0L) }
+    val musicPending = music.any { it.lengthMs <= 0L || usesAnalysis && it.uri in vm.musicAnalysing } || musicFailed
+    val targetMs = soundtrack.maxOfOrNull { it.endMs } ?: 0L
     val musicTooShort = music.isNotEmpty() && targetMs == 0L
+    val group = project.group(groupId)
+    val master = group?.let(project::masterFor)
     var confirmBuild by remember { mutableStateOf(false) }
     var confirmUndo by remember { mutableStateOf(false) }
+    var customOpen by remember { mutableStateOf(false) }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
     ) {
-        Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 26.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 26.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.ContentCut, null, Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
@@ -76,7 +127,7 @@ internal fun MontageSheet(vm: CameraController, project: Project, onDismiss: () 
                 Scenario.entries.forEach { scenario ->
                     FilterChip(
                         selected = project.scenario == scenario,
-                        onClick = { vm.setProjectStyle(scenario, project.dynamics) },
+                        onClick = { vm.setProjectStyle(scenario, project.dynamics, groupId) },
                         label = { Text(scenarioLabel(scenario)) },
                     )
                 }
@@ -87,6 +138,9 @@ internal fun MontageSheet(vm: CameraController, project: Project, onDismiss: () 
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (project.scenario == Scenario.CUSTOM) TextButton({ customOpen = true }) {
+                Text(tr("Настроить свой монтаж", "Custom montage settings"))
+            }
             Text(
                 tr("Динамика", "Dynamics"),
                 Modifier.padding(top = 8.dp),
@@ -100,11 +154,12 @@ internal fun MontageSheet(vm: CameraController, project: Project, onDismiss: () 
                 Dynamics.entries.forEach { dynamics ->
                     FilterChip(
                         selected = project.dynamics == dynamics,
-                        onClick = { vm.setProjectStyle(project.scenario, dynamics) },
+                        onClick = { vm.setProjectStyle(project.scenario, dynamics, groupId) },
                         label = { Text(dynamicsLabel(dynamics)) },
                     )
                 }
             }
+            if (group != null) CutawayModePicker(group.cutawayMode) { vm.setCutawayMode(group.id, it) }
             Text(
                 when {
                     blocked -> tr(
@@ -163,6 +218,30 @@ internal fun MontageSheet(vm: CameraController, project: Project, onDismiss: () 
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (group != null && master != null) {
+                val montage = group.montage
+                val angleCount = remember(montage.takes, master.fromMs, master.sourceEndMs) {
+                    montage.takes.filter { take ->
+                        !take.cutaway && !take.needsReview && take.lengthMs > 0L &&
+                            take.startMs?.let { it < master.sourceEndMs && it + take.lengthMs > master.fromMs } == true
+                    }.distinctBy { it.camera }.size
+                }
+                val libraryCount = remember(montage.takes) { montage.takes.filter { it.cutaway }.distinctBy { it.file }.size }
+                val unfilled = remember(montage, master.fromMs, master.sourceEndMs) {
+                    montage.unfilledVideoMs(master.fromMs, master.sourceEndMs, manualOnly = true)
+                }
+                Text(tr("Доступно ракурсов: %s · Файлов перебивок: %s", "Available angles: %s · Cutaway files: %s")
+                    .format(angleCount, libraryCount), Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
+                if (unfilled > 0L) Text(tr("Без ракурса или ручной вставки: %s", "Without an angle or manual insert: %s")
+                    .format(cutawayTime(unfilled)), style = MaterialTheme.typography.bodySmall)
+            } else if (groupId == null && !empty && !blocked) {
+                val sources = remember(project.clips, project.previous) {
+                    project.montageBase().filterNot { MulticamGroup.isCard(it.file) }
+                }
+                Text(tr("Исходные фрагменты: %s · %s", "Source pieces: %s · %s")
+                    .format(sources.size, formatDuration((sources.sumOf { it.durationMs } / 1000L).toInt())),
+                    Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall)
+            }
             Spacer(Modifier.height(12.dp))
             FilledTonalButton(
                 onClick = { confirmBuild = true },
@@ -194,12 +273,16 @@ internal fun MontageSheet(vm: CameraController, project: Project, onDismiss: () 
             }
         }
     }
+    if (customOpen) CustomMontageDialog(project.customMontage, groupId != null, onDismiss = { customOpen = false }) {
+        vm.setCustomMontage(it, groupId)
+        customOpen = false
+    }
     if (confirmBuild) {
         AlertDialog(
             onDismissRequest = { confirmBuild = false },
             title = {
                 Text(
-                    if (project.multicam != null) {
+                    if (groupId != null) {
                         tr("Пересобрать мультикам?", "Rebuild the multicam montage?")
                     } else if (project.previous != null) {
                         tr("Пересобрать монтаж?", "Rebuild the montage?")
@@ -210,7 +293,7 @@ internal fun MontageSheet(vm: CameraController, project: Project, onDismiss: () 
             },
             text = {
                 Text(
-                    if (project.multicam != null) {
+                    if (groupId != null) {
                         tr(
                             "Автомонтаж обновит выбор ракурсов внутри мультикама. Ручные склейки и клипы вокруг него сохранятся.",
                             "Auto montage updates angles inside the multicam group and keeps manual cuts and surrounding clips.",
@@ -231,7 +314,7 @@ internal fun MontageSheet(vm: CameraController, project: Project, onDismiss: () 
             confirmButton = {
                 TextButton({
                     confirmBuild = false
-                    vm.autoMontage()
+                    vm.autoMontage(groupId)
                 }) { Text(tr("Собрать", "Build")) }
             },
             dismissButton = {
@@ -262,6 +345,32 @@ internal fun MontageSheet(vm: CameraController, project: Project, onDismiss: () 
             },
         )
     }
+}
+
+@Composable
+private fun CutawayModePicker(mode: CutawayMode, onSelect: (CutawayMode) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(tr("Перебивки", "Cutaways"), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+        Box {
+            TextButton({ expanded = true }) { Text(cutawayModeLabel(mode) + " ▾") }
+            DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+                CutawayMode.entries.forEach { option ->
+                    DropdownMenuItem(text = { Text(cutawayModeLabel(option)) }, onClick = {
+                        expanded = false
+                        onSelect(option)
+                    })
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun cutawayModeLabel(mode: CutawayMode): String = when (mode) {
+    CutawayMode.ACCENTS -> tr("Акценты", "Accents")
+    CutawayMode.FILL_GAPS -> tr("Заполнять пропуски", "Fill gaps")
+    CutawayMode.MANUAL -> tr("Только вручную", "Manual only")
 }
 
 /** The six scenarios as the phone's interface names them. */

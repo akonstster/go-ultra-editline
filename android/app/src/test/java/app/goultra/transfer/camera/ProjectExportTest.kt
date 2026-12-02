@@ -7,8 +7,56 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProjectExportTest {
+    @Test
+    fun `export can omit both kinds of subtitles while retaining titles`() {
+        val title = ProjectTextCue("title", "Opening", 0L, 500L, kind = TextCueKind.TITLE)
+        val manual = ProjectTextCue("manual", "Manually entered", 1_000L, 2_000L)
+        val automatic = ProjectTextCue("automatic", "Recognized", 2_000L, 3_000L, generated = true)
+        val project = Project("p", "Video", textCues = listOf(title, manual, automatic))
+        assertEquals(listOf(title, manual, automatic), ProjectExport.withSubtitles(project, true).textCues)
+        assertEquals(listOf(title), ProjectExport.withSubtitles(project, false).positionedText().map { it.cue })
+        assertEquals(3, project.textCues.size)
+    }
+
     private fun clip(file: String, from: Long, to: Long, still: Boolean = false) =
         ProjectClip(file, from, to, role = if (still) ProjectClip.Role.STILL else ProjectClip.Role.TAKE)
+
+    @Test
+    fun `portrait source keeps its dimensions and clip framing survives project JSON`() {
+        val source = ProjectFrame(sourceWidth = 1080, sourceHeight = 1920, sourceBitrate = 16_000_000, sourceFile = "A")
+        val picture = clip("A", 0, 1000)
+        assertEquals(1080 to 1920, source.size())
+        assertEquals(16_000_000, source.bitrate())
+        assertFalse(ProjectExport.requiresFraming(source, listOf(picture)))
+        assertTrue(ProjectExport.requiresFraming(source, listOf(picture.copy(file = "B"), picture)))
+        val frame = source.copy(aspect = FrameAspect.SQUARE, lines = 720, quality = RenderQuality.HIGH)
+        assertEquals(720 to 720, frame.size())
+        assertEquals(6_220_800, frame.bitrate())
+        val framed = picture.copy(framing = ClipFraming(FrameFit.FILL, y = 0.75f))
+        val project = Project("p", "Video", clips = listOf(framed), frame = frame)
+        assertEquals(project, Project.decode(Project.encode(project)))
+        assertTrue(ProjectExport.requiresFraming(source, listOf(framed)))
+    }
+
+    @Test
+    fun `fill can slide only on the axis that extends beyond the project frame`() {
+        assertEquals(FramePlacement(0.5f, 1f, 0f, 0f), framePlacement(1f, 2f, FrameFit.FIT, 1f, 1f))
+        assertEquals(FramePlacement(1f, 2f, 0f, 0.5f), framePlacement(1f, 2f, FrameFit.FILL, 1f, 1f))
+        assertEquals(FramePlacement(2f, 1f, -0.5f, 0f), framePlacement(2f, 1f, FrameFit.FILL, -1f, -1f))
+    }
+
+    @Test
+    fun `export fills the audio tail with background and supports audio only`() {
+        val picture = listOf(clip("A", 200, 1_200))
+        assertEquals(picture, ProjectExport.withBackgroundTail(picture, 1_000))
+        val extended = ProjectExport.withBackgroundTail(picture, 2_500)
+        assertEquals(picture.single(), extended.first())
+        assertEquals(clip(Multicam.GAP_FILE, 0, 1_500, still = true), extended.last())
+        assertEquals(2_500L, extended.sumOf { it.durationMs })
+        assertFalse(ProjectExport.canCopy(extended))
+        assertEquals(listOf(clip(Multicam.GAP_FILE, 0, 2_500, still = true)),
+            ProjectExport.withBackgroundTail(emptyList(), 2_500))
+    }
 
     @Test
     fun `pieces of one file in order go as one run`() {

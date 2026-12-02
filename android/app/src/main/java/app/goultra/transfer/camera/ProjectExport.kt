@@ -2,6 +2,19 @@ package app.goultra.transfer.camera
 
 /** How a project is put into one video file: which pieces go together, and whether it can be made without re-encoding. */
 object ProjectExport {
+    internal fun withSubtitles(project: Project, include: Boolean): Project =
+        if (include) project else project.copy(textCues = project.textCues.filter { it.kind == TextCueKind.TITLE })
+
+    internal fun requiresFraming(frame: ProjectFrame, clips: List<ProjectClip>): Boolean =
+        frame.changed || clips.any { it.framing != ClipFraming() } ||
+            frame.sourceFile?.let { name -> clips.firstOrNull { it.role != ProjectClip.Role.STILL }?.file != name } == true
+
+    internal fun withBackgroundTail(clips: List<ProjectClip>, audioEndMs: Long): List<ProjectClip> {
+        val tailMs = audioEndMs - clips.sumOf { it.durationMs }
+        if (tailMs <= 0L) return clips
+        return clips + ProjectClip(Multicam.GAP_FILE, 0L, tailMs, role = ProjectClip.Role.STILL)
+    }
+
     /** One file's pieces in a row: read with one extractor, cut and joined without re-reading the file. [first]: its first card (from 0). */
     data class Run(val file: String, val pieces: List<Highlight>, val first: Int = 0)
 

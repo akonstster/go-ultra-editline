@@ -79,7 +79,7 @@ fun ProjectsTab(vm: CameraController) {
             initial = editing?.name.orEmpty(),
             onDismiss = { creating = false; renaming = null },
             onDone = { name ->
-                if (editing == null) vm.createProject(name) else vm.renameProject(editing, name)
+                if (editing == null) vm.showProject(vm.createProject(name)) else vm.renameProject(editing, name)
                 creating = false
                 renaming = null
             },

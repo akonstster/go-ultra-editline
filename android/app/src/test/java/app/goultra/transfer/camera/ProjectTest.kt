@@ -14,6 +14,30 @@ import java.nio.file.Files
  */
 class ProjectTest {
     @Test
+    fun `voiceover recording time survives project serialization`() {
+        val source = ProjectMusic("file:///voiceovers/take.m4a", lengthMs = 1_000L, recordedAtMs = 1_762_400_000_000L)
+        val project = Project("voice", "Voice", audioClips = listOf(ProjectAudioClip("take", source, voiceover = true)))
+        assertEquals(source.recordedAtMs, Project.decode(Project.encode(project))?.audioClips?.single()?.source?.recordedAtMs)
+        assertNull(ProjectMusic.from(source.copy(recordedAtMs = null).toJson())?.recordedAtMs)
+    }
+
+    @Test
+    fun `project background and generated clips survive saving`() {
+        val blue = 0xff4c8bec.toInt()
+        val red = 0xffe94d59.toInt()
+        val first = ProjectSolid.clip(blue, 2_500)
+        val second = ProjectSolid.clip(blue, 2_500)
+        val edited = ProjectSolid.clip(red, 4_250, first)
+        assertTrue(first.file != second.file)
+        assertEquals(first.file.substring(15), edited.file.substring(15))
+        assertEquals(red, ProjectSolid.colour(edited.file))
+        assertEquals(4_250L, edited.durationMs)
+        assertEquals(ProjectClip.Role.STILL, edited.role)
+        val project = Project("solids", "Solids", clips = listOf(edited, second), backgroundColour = blue)
+        assertEquals(project, Project.decode(Project.encode(project)))
+    }
+
+    @Test
     fun `drop edits preserve the main accent and survive a project round trip`() {
         val source = ProjectMusic("song", lengthMs = 9_000, drops = listOf(2_000L, 6_000L), activeDropMs = 6_000)
         val added = source.addedDrop(4_000)

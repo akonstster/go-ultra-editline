@@ -323,13 +323,13 @@ doesn't turn, but it no longer plays in full screen (autoplay is stopped there),
 the photo's `graphicsLayer` uses −90°, `SCREEN_VERTEX_ROT90` mirrors it, and media3's `setRotationDegrees(90f)` happens
 to come out anti-clockwise too.
 See `CLAUDE.md` → "Сборка Android" (JDK 17 path, `gradlew.bat assembleDebug`, adb install). `CLAUDE.md` lives only on
-the user's PC (gitignored), so cloud sessions don't see it: the steps to give the user (PowerShell, repo root
-`C:\Users\nonroot\myprojects\go-ultra-transfer`; adb is **not** on PATH):
+the user's PC (gitignored), so cloud sessions don't see it. From the repository root in PowerShell, with
+`ANDROID_HOME` pointing to the installed Android SDK:
 ```
 git pull
 cd android
 .\gradlew.bat assembleDebug
-& C:\Users\nonroot\android-sdk\platform-tools\adb.exe install -r app\build\outputs\apk\debug\app-debug.apk
+& "$env:ANDROID_HOME\platform-tools\adb.exe" install -r app\build\outputs\apk\debug\app-debug.apk
 ```
 The debug phone is a
 Poco X3 (Android 12); the target is a Huawei Mate 80 Pro (logcat doesn't show app logs there — use log.txt).

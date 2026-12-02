@@ -32,6 +32,39 @@ class ProjectSoundTest {
             assertArrayEquals(raw.copyOfRange(position, position + slice.size), slice)
         }
     }
+
+    @Test
+    fun `changing a clip gain keeps streaming the next frames from the same decoder`() {
+        val clip = ProjectAudioClip("voice", ProjectMusic("voice.m4a", lengthMs = 1_000))
+        var levels = mapOf(clip.id to 1.0)
+        var opened = 0
+        val reads = mutableListOf<Long>()
+        val pcm = ByteArray(4_096 * 4)
+        ProjectSound.Wave(listOf(clip), 1_000, {
+            opened++
+            object : ClipAudio.PcmSource {
+                override val rate = 48_000
+                override val channels = 1
+                override val durationMs = 1_000L
+                override val delayFrames = 0
+                override fun read(from: Long, count: Int): ShortArray {
+                    reads += from
+                    return ShortArray(count) { 16_384 }
+                }
+                override fun release() = Unit
+            }
+        }, position = 44 + 4_800L * 4, clipLevels = { levels }).use { wave ->
+            val samples = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(pcm.size, wave.read(pcm, 0, pcm.size))
+            assertEquals(16_384.toShort(), samples.getShort(0))
+            levels = mapOf(clip.id to 0.5)
+            assertEquals(pcm.size, wave.read(pcm, 0, pcm.size))
+            assertEquals(8_192.toShort(), samples.getShort(0))
+        }
+        assertEquals(1, opened)
+        assertEquals(listOf(4_800L, 8_896L, 12_992L), reads)
+    }
+
     @Test
     fun `the clips' sound and the music are added at their own levels`() {
         val clips = floatArrayOf(0.5f, -0.5f)

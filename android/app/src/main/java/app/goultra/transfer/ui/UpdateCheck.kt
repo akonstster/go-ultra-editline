@@ -24,31 +24,42 @@ data class UpdateInfo(
  * same 0.x line beats its alphas (0.17 > 0.17-alpha3).
  */
 object UpdateCheck {
-    private const val API = "https://api.github.com/repos/akonstster/go-ultra-transfer/releases?per_page=30"
+    private const val API = "https://api.github.com/repos/akonstster/go-ultra-editline/releases?per_page=30"
+    private val versionPattern = Regex("""v?(\d+)\.(\d+)(?:\.(\d+))?(?:-([A-Za-z]+)(\d+)?)?""")
+
+    private data class Version(
+        val major: Int = 0,
+        val minor: Int = 0,
+        val patch: Int = 0,
+        val stable: Boolean = false,
+        val prereleaseNumber: Int = 0,
+    ) : Comparable<Version> {
+        override fun compareTo(other: Version): Int =
+            compareValuesBy(this, other, Version::major, Version::minor, Version::patch, Version::stable, Version::prereleaseNumber)
+    }
 
     /** An alpha (any dash-carrying) build: the `universal` channel. */
     fun isAlpha(version: String): Boolean = version.contains('-')
 
-    /**
-     * A version as one comparable number: `0.16` → (0, 16, stable), `0.17-alpha3` → (0, 17, alpha 3), `0.18` → …
-     * The stable flag sits above the alpha number, so a stable release wins over an alpha of the same line.
-     */
-    fun score(version: String): Long {
-        // Letters for the channel and digits for its number: `\w+` would swallow the digit and make alpha2 == alpha3.
-        val m = Regex("""(\d+)\.(\d+)(?:-([A-Za-z]+)(\d+)?)?""").find(version.removePrefix("v")) ?: return 0L
-        val major = (m.groupValues[1].toIntOrNull() ?: 0).toLong()
-        val minor = (m.groupValues[2].toIntOrNull() ?: 0).toLong()
-        val stable = if (m.groupValues[3].isEmpty()) 1L else 0L // a dash means a pre-release
-        val number = (m.groupValues[4].toIntOrNull() ?: 0).toLong()
-        return (major shl 40) or (minor shl 24) or (stable shl 16) or number
+    // Older releases used two components, so their patch component defaults to zero.
+    private fun versionOf(version: String): Version {
+        val match = versionPattern.matchEntire(version) ?: return Version()
+        val (major, minor, patch, channel, number) = match.destructured
+        return Version(
+            major = major.toIntOrNull() ?: 0,
+            minor = minor.toIntOrNull() ?: 0,
+            patch = patch.toIntOrNull() ?: 0,
+            stable = channel.isEmpty(),
+            prereleaseNumber = number.toIntOrNull() ?: 0,
+        )
     }
 
-    fun isNewer(current: String, candidate: String): Boolean = score(candidate) > score(current)
+    fun isNewer(current: String, candidate: String): Boolean = versionOf(candidate) > versionOf(current)
 
     /** The release worth offering to [current], or null when nothing of its channel is newer. */
     fun best(releases: List<UpdateInfo>, current: String, alpha: Boolean): UpdateInfo? =
         releases.filter { alpha || !it.prerelease }
-            .maxByOrNull { score(it.tag) }
+            .maxByOrNull { versionOf(it.tag) }
             ?.takeIf { isNewer(current, it.tag) }
 
     /** `GET /releases` — the releases of the repository (no token needed: the repo is public). Null when offline. */
@@ -58,7 +69,7 @@ object UpdateCheck {
                 connectTimeout = 5_000
                 readTimeout = 5_000
                 setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "go-ultra-transfer-update-check")
+                setRequestProperty("User-Agent", "go-ultra-editline-update-check")
             }
             try {
                 if (conn.responseCode != 200) return@runCatching null

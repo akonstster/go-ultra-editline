@@ -2,6 +2,7 @@
 android/.gradle/
 android/build/
 android/app/build/
+android/app/.cxx/
 android/.kotlin/
 android/local.properties
 android/captures/
@@ -34,3 +35,6 @@ android/keystore.properties
 android/keystore/
 *.jks
 *.keystore
+
+# Local screenshots with identifiable people
+docs/screenshots-private/

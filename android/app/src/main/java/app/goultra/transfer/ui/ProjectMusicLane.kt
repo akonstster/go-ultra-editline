@@ -1,5 +1,7 @@
 package app.goultra.transfer.ui
 
+import androidx.compose.material.icons.filled.Title
+
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,6 +20,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
@@ -35,6 +38,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
@@ -60,7 +64,7 @@ import app.goultra.transfer.camera.MusicGrid
 import app.goultra.transfer.camera.Project
 import app.goultra.transfer.camera.ProjectMusic
 import app.goultra.transfer.camera.ProjectAudioClip
-import app.goultra.transfer.camera.Multicam
+import app.goultra.transfer.camera.MulticamGroup
 import kotlin.math.roundToInt
 
 /** Which sheet stands open under the project (none, the sound's, the tempo's, the montage's). */
@@ -72,7 +76,10 @@ private enum class Sheet { NONE, SOUND, TEMPO, MONTAGE, HISTORY }
 @Composable
 internal fun ProjectMusicLane(
     vm: CameraController, p: Project, clockMs: Long, choosingAudio: Boolean,
+    groupId: String?,
     onChooseAudio: (Boolean) -> Unit, onOpenDrops: () -> Unit, onOpenMulticam: () -> Unit,
+    onVoiceover: () -> Unit,
+    onOpenCaptions: () -> Unit,
 ) {
     val audio = vm.activeAudioClip(p)
     val music = audio?.source
@@ -107,19 +114,21 @@ internal fun ProjectMusicLane(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Tool(tr("Звук", "Sound"), Icons.Filled.VolumeUp) { sheet = Sheet.SOUND }
+                    if (groupId == null) Tool(tr("Дубляж", "Voiceover"), Icons.Filled.Mic, onClick = onVoiceover)
+                    Tool(tr("Текст", "Text"), androidx.compose.material.icons.Icons.Filled.Title, onClick = onOpenCaptions)
                     Tool(tr("Темп", "Tempo"), Icons.Filled.Speed) { sheet = Sheet.TEMPO }
-                    if (audio != null) Tool(tr("Дропы", "Drops"), Icons.Filled.Diamond, onOpenDrops)
+                    if (audio != null) Tool(tr("Дропы", "Drops"), Icons.Filled.Diamond, onClick = onOpenDrops)
                     Tool(tr("Монтаж", "Montage"), Icons.Filled.ContentCut) { sheet = Sheet.MONTAGE }
                     Tool(tr("История", "History"), Icons.Filled.History) { sheet = Sheet.HISTORY }
-                    Tool(tr("Мультикам", "Multicam"), Icons.Filled.Videocam, onOpenMulticam)
+                    Tool(tr("Мультикам", "Multicam"), Icons.Filled.Videocam, onClick = onOpenMulticam)
                 }
             }
         }
     }
     when (sheet) {
-        Sheet.SOUND -> SoundSheet(vm, p, audio, onPick = { onChooseAudio(true) }, onDismiss = { sheet = Sheet.NONE })
+        Sheet.SOUND -> SoundSheet(vm, p, audio, onPick = if (groupId == null) ({ onChooseAudio(true) }) else null, onDismiss = { sheet = Sheet.NONE })
         Sheet.TEMPO -> audio?.let { TempoSheet(vm, it.source, it.sourceAt(clockMs), onDismiss = { sheet = Sheet.NONE }) }
-        Sheet.MONTAGE -> MontageSheet(vm, p, onDismiss = { sheet = Sheet.NONE })
+        Sheet.MONTAGE -> MontageSheet(vm, p, groupId, onDismiss = { sheet = Sheet.NONE })
         Sheet.HISTORY -> HistorySheet(vm, p.id, onDismiss = { sheet = Sheet.NONE })
         Sheet.NONE -> Unit
     }
@@ -191,9 +200,10 @@ private fun HistoryActionRow(action: Phrase, next: Boolean) {
 
 /** A toolbox button: a fixed, readable card. It never takes an equal share of the row, so its label can scroll. */
 @Composable
-private fun Tool(name: String, icon: ImageVector, onClick: () -> Unit) {
+private fun Tool(name: String, icon: ImageVector, enabled: Boolean = true, onClick: () -> Unit) {
     FilledTonalButton(
         onClick = onClick,
+        enabled = enabled,
         modifier = Modifier.width(96.dp).height(62.dp),
         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
     ) {
@@ -212,7 +222,7 @@ private fun Tool(name: String, icon: ImageVector, onClick: () -> Unit) {
 /** All the sound there is: the track (picked, replaced, taken off) and the two levels under it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SoundSheet(vm: CameraController, project: Project, audio: ProjectAudioClip?, onPick: () -> Unit, onDismiss: () -> Unit) {
+private fun SoundSheet(vm: CameraController, project: Project, audio: ProjectAudioClip?, onPick: (() -> Unit)?, onDismiss: () -> Unit) {
     val music = audio?.source
     var deleting by remember { mutableStateOf<ProjectAudioClip?>(null) }
     ModalBottomSheet(
@@ -229,15 +239,13 @@ private fun SoundSheet(vm: CameraController, project: Project, audio: ProjectAud
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                TextButton(onPick) {
+                if (onPick != null) TextButton(onPick) {
                     Icon(Icons.Filled.Add, tr("Добавить файлы", "Add files"))
                 }
-                if (audio != null && (project.multicam == null || audio.id != Multicam.MASTER_ID)) {
+                if (audio != null && !MulticamGroup.isMaster(audio.id)) {
                     IconButton({ deleting = audio }) { Icon(Icons.Filled.Close, tr("Убрать трек", "Remove the track")) }
                 }
             }
-            // The mix is the project's own: it stays adjustable while no track is picked, and a new track inherits it.
-            MusicSound(vm, project)
             if (audio != null) {
                 Level(tr("Выбранный клип", "Selected clip"), audio.volume, audio.id) { level ->
                     vm.updateAudioClip(audio.id, Phrase("Изменена громкость аудиоклипа", "Changed audio clip volume")) {
@@ -245,6 +253,8 @@ private fun SoundSheet(vm: CameraController, project: Project, audio: ProjectAud
                     }
                 }
             }
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            MusicSound(vm, project)
         }
     }
     deleting?.let { clip ->
@@ -418,33 +428,35 @@ private fun TrackState(peaks: FloatArray?, failed: Boolean, analysing: Boolean) 
  */
 @Composable
 private fun MusicSound(vm: CameraController, project: Project) {
-    Level(tr("Музыка", "Music"), project.musicVolume, "music") { v -> vm.setProjectMusicVolume(v) }
-    Level(tr("Звук роликов", "Clips' sound"), project.videoVolume, "video") { v -> vm.setProjectVideoVolume(v) }
-    Level(tr("Клик", "Click"), project.clickVolume, "click") { v -> vm.setProjectClickVolume(v) }
+    Level(tr("Все аудиоклипы", "All audio clips"), project.musicVolume, "music") { v -> vm.setProjectMusicVolume(v) }
+    Level(tr("Звук из видео", "Video source audio"), project.videoVolume, "video") { v -> vm.setProjectVideoVolume(v) }
+    Level(tr("Метроном", "Metronome"), project.clickVolume, "click") { v -> vm.setProjectClickVolume(v) }
 }
 
 /** One level: its name, a slider over the rest of the row, and its percent. Kept when the finger lets go. */
 @Composable
-private fun Level(name: String, value: Double, key: String, onSet: (Double) -> Unit) {
-    var level by remember(key, value) { mutableStateOf(value.toFloat().coerceIn(0f, 1f)) }
+internal fun Level(name: String, value: Double, key: String, onPreview: (Double) -> Unit = {}, onSet: (Double) -> Unit) {
+    var level by remember(key, value) { mutableStateOf(if (value <= 0.0) 0f else
+        ((20 * kotlin.math.log10(value) + 60) / 60).toFloat().coerceIn(0.001f, 1f)) }
+    fun gain(position: Float): Double = if (position == 0f) 0.0 else Math.pow(10.0, (position - 1.0) * 3)
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().height(36.dp)) {
         Text(
             name,
-            Modifier.width(96.dp),
+            Modifier.width(122.dp),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
         Slider(
             value = level,
-            onValueChange = { level = it },
-            onValueChangeFinished = { onSet(level.toDouble()) },
+            onValueChange = { level = it; onPreview(gain(it)) },
+            onValueChangeFinished = { onSet(gain(level)) },
             valueRange = 0f..1f,
             modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
         )
         Text(
-            "${(level * 100).roundToInt()} %",
+            if (level == 0f) "−∞ dB" else "${((level - 1) * 60).roundToInt()} dB",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

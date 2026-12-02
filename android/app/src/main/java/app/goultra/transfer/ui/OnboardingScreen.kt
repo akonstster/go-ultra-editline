@@ -139,7 +139,7 @@ fun OnboardingScreen(
             Spacer(Modifier.weight(1f))
             // No camera (yet): use the app with the phone's files; the camera can be set up later from menu ⋮.
             if (controller.setup !is ConnState.Working && controller.setup != ConnState.Connected) {
-                TextButton(controller::skipOnboarding) { Text(tr("Пропустить", "Skip")) }
+                TextButton(controller::skipOnboarding) { Text(tr("Продолжить как редактор", "Continue as an editor")) }
             }
             OtherCamerasPicker(controller, onOtherCameras)
         }
@@ -160,8 +160,7 @@ private fun OtherCamerasPicker(controller: CameraController, onPick: (OtherSerie
             onConnect = {
                 goInfo = false
                 // Leave the wizard and connect at once: the app picks up the Wi-Fi the user joined by hand.
-                controller.skipOnboarding()
-                controller.connect()
+                controller.finishOnboarding()
             },
         )
     }

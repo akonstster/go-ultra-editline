@@ -11,7 +11,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
 import app.goultra.transfer.BuildConfig
+import app.goultra.transfer.R
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -31,7 +33,7 @@ fun AboutDialog(onDismiss: () -> Unit) {
         title = { Text(tr("О приложении", "About")) },
         text = {
             Column {
-                Text("insta360 transfer")
+                Text(stringResource(R.string.app_name))
                 Spacer(Modifier.height(12.dp))
                 Text("${tr("Версия", "Version")}: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}, ${BuildConfig.BUILD_TYPE})")
                 Text("${tr("Номер сборки", "Build number")}: $built")

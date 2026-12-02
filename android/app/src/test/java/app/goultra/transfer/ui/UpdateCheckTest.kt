@@ -26,6 +26,14 @@ class UpdateCheckTest {
     }
 
     @Test
+    fun `versions compare across the first stable release and its patches`() {
+        assertTrue(UpdateCheck.isNewer("0.19-alpha46", "v1.0.0"))
+        assertTrue(UpdateCheck.isNewer("1.0.0", "v1.0.1"))
+        assertTrue(UpdateCheck.isNewer("1.0.1-alpha2", "v1.0.1"))
+        assertFalse(UpdateCheck.isNewer("1.0.0", "v1.0.0-alpha1"))
+    }
+
+    @Test
     fun `an alpha sees pre-releases, a stable build only stables`() {
         val releases = listOf(rel("v0.17-alpha2", true), rel("v0.17-alpha3", true), rel("v0.16", false))
         // The alpha build is offered the next alpha of its line…

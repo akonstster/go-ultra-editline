@@ -17,6 +17,7 @@ internal class ProjectAudioDataSource(
     private val clips: List<ProjectAudioClip>,
     private val lengthMs: Long,
     private val mixPreview: ((ByteBuffer, Long) -> Unit)?,
+    private val clipLevels: () -> Map<String, Double>,
 ) : BaseDataSource(false) {
     private var wave: ProjectSound.Wave? = null
     private var uri: Uri? = null
@@ -25,7 +26,7 @@ internal class ProjectAudioDataSource(
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
         val input = try {
-            ProjectSound.Wave(clips, lengthMs, ProjectPcmCache.of(context)::open, dataSpec.position, mixPreview)
+            ProjectSound.Wave(clips, lengthMs, ProjectPcmCache.of(context)::open, dataSpec.position, mixPreview, clipLevels)
         } catch (error: IllegalArgumentException) {
             throw IOException("Invalid project audio range", error)
         }

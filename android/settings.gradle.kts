@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "GoUltraTransfer"
+rootProject.name = "GoUltraEditline"
 include(":app")

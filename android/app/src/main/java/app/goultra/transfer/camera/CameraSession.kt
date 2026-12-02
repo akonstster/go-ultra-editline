@@ -701,8 +701,15 @@ class CameraSession(private val context: Context, private val log: (String) -> U
         t.onStream = onPacket
         val r = t.request(Proto.CMD_START_LIVE_STREAM, ByteArray(0))
         log("StartLiveStream: ${r?.code}")
-        if (r?.code == 200) t.request(Proto.CMD_IFRAME_REQUEST, ByteArray(0), 3_000)
+        if (r?.code == 200) requestLiveKeyframe(t)
         return r?.code == 200
+    }
+
+    suspend fun requestLiveKeyframe() { tcp?.let { requestLiveKeyframe(it) } }
+
+    private suspend fun requestLiveKeyframe(t: CameraTcp) {
+        val response = t.request(Proto.CMD_IFRAME_REQUEST, ByteArray(0), 3_000)
+        log("IFRAME_REQUEST: ${response?.code}")
     }
 
     suspend fun stopLive() {

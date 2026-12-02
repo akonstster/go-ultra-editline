@@ -1,6 +1,11 @@
 package app.goultra.transfer.ui
 
+import app.goultra.transfer.camera.AudioLane
+import app.goultra.transfer.camera.Multicam
+import app.goultra.transfer.camera.ProjectAudioClip
 import app.goultra.transfer.camera.ProjectClip
+import app.goultra.transfer.camera.ProjectMusic
+import app.goultra.transfer.camera.audioRenderClips
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -10,6 +15,60 @@ import org.junit.Test
  * zooming about the fingers, following the clock, and dragging the music along.
  */
 class TimelineGeometryTest {
+    private fun track(id: String, start: Long, row: Int, duration: Long = 6_000) =
+        ProjectAudioClip(id, ProjectMusic(id, lengthMs = duration), startMs = start, lane = row)
+
+    private fun rows(clips: List<ProjectAudioClip>) = audioRows(clips).associate { it.clip.id to it.row }
+
+    private fun transitions(clips: List<ProjectAudioClip>) = AudioLane(clips).intersections
+        .filter { it.crossfade }.map { it.left.id to it.right.id }
+
+    @Test
+    fun `the top row accepts a second clip and keeps the multicam master next to the video`() {
+        val master = track(Multicam.MASTER_ID, 6_000, 0, duration = 16_000)
+        val a = track("a", 12_000, 1)
+        val b = track("b", 14_000, 2)
+        val clips = listOf(a, b, master)
+        val moved = placeAudioInRow(clips, a.id, a.startMs, 0)
+        val restored = moved.map { checkNotNull(ProjectAudioClip.from(it.toJson())) }
+        assertEquals(mapOf(master.id to 0, "a" to 0, "b" to 2), rows(restored))
+        assertEquals(listOf(master.id to "a"), transitions(restored))
+        assertEquals(listOf(mapOf("a" to true)), audioRenderClips(restored).map { it.crossfades }.filter { it.isNotEmpty() })
+        assertEquals(clips.map { it.startMs }, restored.map { it.startMs })
+    }
+
+    @Test
+    fun `a third simultaneous clip takes a free row without joining another overlapping clip`() {
+        val a = track("a", 0, 0)
+        val b = track("b", 2_000, 0)
+        val c = track("c", 4_000, 1)
+        val bed = track("bed", 10_000, 1)
+        val moved = placeAudioInRow(listOf(a, b, c, bed), c.id, 5_000, 0)
+        assertEquals(mapOf("a" to 0, "b" to 0, "bed" to 1, "c" to 2), rows(moved))
+        assertEquals(listOf("a" to "b"), transitions(moved))
+    }
+
+    @Test
+    fun `removing a transition keeps the master fixed and the other transition intact`() {
+        val a = track("a", 0, 0)
+        val master = track(Multicam.MASTER_ID, 4_000, 0)
+        val b = track("b", 8_000, 0)
+        val clips = listOf(a, master, b)
+        val separated = separateAudioCrossfade(clips, a.id, master.id)
+        assertEquals(mapOf("a" to 1, master.id to 0, "b" to 0), rows(separated))
+        assertEquals(clips.map { it.startMs }, separated.map { it.startMs })
+        assertEquals(listOf(master.id to "b"), transitions(separated))
+        val joined = placeAudioInRow(separated, a.id, a.startMs, 0)
+        assertEquals(listOf("a" to master.id, master.id to "b"), transitions(joined))
+    }
+
+    @Test
+    fun `vertical zoom keeps the same point under the pinch midpoint`() {
+        assertEquals(550f, verticalZoomScroll(250f, 50f, 2f), 0.01f)
+        assertEquals(250f, verticalZoomScroll(550f, 50f, .5f), 0.01f)
+        assertEquals(0f, verticalZoomScroll(0f, 50f, .5f), 0.01f)
+    }
+
     private fun clip(from: Long, to: Long) = ProjectClip(file = "A.mp4", fromMs = from, toMs = to)
 
     /** Three pieces — 1 s, 2 s and 1 s — so the project runs 0–4000 and its pieces start at 0, 1000 and 3000. */
@@ -112,6 +171,29 @@ class TimelineGeometryTest {
         assertEquals(clip.projectAt(5_000L), extendedHead.projectAt(5_000L))
         assertEquals(clip.copy(toMs = 8_000L), editAudio(clip, AudioEdit.END, -2_000L))
         assertEquals(clip.copy(toMs = null), editAudio(clip, AudioEdit.END, 12_000L))
+    }
+
+    @Test
+    fun `the anchored multicam head restores source audio at project zero`() {
+        val clip = app.goultra.transfer.camera.ProjectAudioClip(
+            app.goultra.transfer.camera.Multicam.MASTER_ID,
+            app.goultra.transfer.camera.ProjectMusic("track", lengthMs = 20_000L),
+            fromMs = 3_000L, toMs = 10_000L,
+        )
+        val extended = editAudio(clip, AudioEdit.START, -2_000L, anchoredStart = true)
+        assertEquals(clip.copy(fromMs = 1_000L), extended)
+        assertEquals(9_000L, extended.durationMs)
+        assertEquals(clip.copy(fromMs = 0L), editAudio(clip, AudioEdit.START, -9_000L, anchoredStart = true))
+        assertEquals(clip, editAudio(extended, AudioEdit.START, 2_000L, anchoredStart = true))
+
+        val inward = previewMulticamHead(clip, 1_000L)
+        val outward = previewMulticamHead(clip, -2_000L)
+        assertEquals(1_000L, inward.startMs)
+        assertEquals(-2_000L, outward.startMs)
+        assertEquals(clip.endMs, inward.endMs)
+        assertEquals(clip.endMs, outward.endMs)
+        assertEquals(clip.projectAt(5_000L), inward.projectAt(5_000L))
+        assertEquals(clip.projectAt(5_000L), outward.projectAt(5_000L))
     }
 
     @Test

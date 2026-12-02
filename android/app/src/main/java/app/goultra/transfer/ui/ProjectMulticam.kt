@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,8 +20,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -34,23 +35,30 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -59,14 +67,36 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
 import app.goultra.transfer.camera.CameraFile
+import app.goultra.transfer.camera.MediaKind
 import app.goultra.transfer.camera.Multicam
 import app.goultra.transfer.camera.MulticamCutaway
 import app.goultra.transfer.camera.MulticamTake
@@ -76,94 +106,253 @@ import app.goultra.transfer.camera.TrackAudio
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToLong
+import kotlin.math.roundToInt
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 private fun cameraLabel(camera: Int) = tr("Камера %s", "Angle %s").format(camera)
 
 internal data class MulticamHighlight(val start: Long, val end: Long, val cut: Long?)
 
+@Composable
+internal fun MulticamGroupsDialog(vm: CameraController, project: Project, onDismiss: () -> Unit, onOpen: (String) -> Unit, onNew: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Группы мультикама", "Multicam groups")) },
+        text = {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+                items(project.multicamGroups, key = { it.id }) { group ->
+                    val master = project.masterFor(group)
+                    val shot = remember(group, master?.fromMs, master?.sourceEndMs) {
+                        master?.let { group.montage.clips(fromMs = it.fromMs, untilMs = it.sourceEndMs) }
+                            ?.firstOrNull { it.file != Multicam.GAP_FILE }
+                    }
+                    val file = shot?.let { vm.previewFile(it.file) ?: vm.offlineFile(it.file) }
+                    val thumbnail by produceState<ImageBitmap?>(null, shot, file) {
+                        value = if (shot != null && file != null) vm.timelineFrame(file, shot.fromMs, keep = true) else null
+                    }
+                    Row(Modifier.fillMaxWidth().clickable { onOpen(group.id) }.padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Box(Modifier.size(72.dp, 42.dp).clipToBounds()
+                            .background(MaterialTheme.colorScheme.surfaceContainerHighest), contentAlignment = Alignment.Center) {
+                            val image = thumbnail
+                            if (image != null) Image(image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            else Icon(Icons.Filled.Videocam, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        val duration = master?.durationMs ?: 0L
+                        Text(group.name.ifBlank { tr("Мультикам", "Multicam") } + " · " +
+                            formatDuration((duration / 1_000L).toInt()), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onNew) { Text(tr("Новая группа", "New group")) } },
+        dismissButton = { TextButton(onDismiss) { Text(tr("Закрыть", "Close")) } },
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun MulticamSetup(vm: CameraController, project: Project, onDismiss: () -> Unit) {
-    val saved = remember(project.id) { vm.multicamPickerSelection(project) }
-    val request = vm.multicamPickerRequest?.takeIf { it.projectId == project.id }
-    val selected = remember(project.id, request) {
+internal fun MulticamSetup(vm: CameraController, project: Project, addMedia: Boolean = false, groupId: String? = null,
+                           addCutaways: Boolean = false, onAddSolid: (() -> Unit)? = null, onDismiss: () -> Unit) {
+    val group = project.group(groupId)
+    val saved = remember(project.id, groupId) { vm.multicamPickerSelection(project, groupId) }
+    val request = vm.multicamPickerRequest?.takeIf { it.projectId == project.id && groupId == null && !addMedia }
+    val selected = remember(project.id, groupId, request) {
         mutableStateMapOf<String, Int>().apply {
-            putAll(saved.cameras)
+            if (!addMedia) putAll(saved.cameras)
             var next = (values.maxOrNull() ?: 0) + 1
-            for (name in request?.videos.orEmpty()) if (name !in this) put(name, next++)
+            if (!addMedia) for (name in request?.videos.orEmpty()) if (name !in this) put(name, next++)
         }
     }
-    val videos = vm.multicamVideoFiles
+    val videos = if (addMedia) vm.projectPickerFiles else vm.multicamVideoFiles
     val audioFiles = vm.projectAudioFiles
     val audio = remember(audioFiles) { audioFiles.map { it.name } }
     val available = remember(videos) { videos.associateBy { it.name } }
-    val configuredCutaways = remember(project.multicam) {
-        project.multicam?.takes.orEmpty().filter { it.cutaway }.map { it.file }.toSet()
+    val configuredCutaways = remember(project.id, groupId) {
+        mutableStateMapOf<String, Boolean>().apply {
+            group?.montage?.takes.orEmpty().filter { it.cutaway }.forEach { put(it.file, true) }
+        }
     }
+    val defaultName = tr("Мультикам", "Multicam") + " " +
+        ((1..project.multicamGroups.size + 1).first { n -> project.multicamGroups.none { it.name.endsWith(" $n") } })
+    var nameDraft by remember(project.id, groupId) { mutableStateOf(group?.name?.takeIf { it.isNotBlank() } ?: defaultName) }
+    var affectedShots by remember { mutableStateOf(emptyList<Multicam.Shot>()) }
+    var syncAfterConfirm by remember { mutableStateOf(false) }
     var query by remember(project.id) { mutableStateOf("") }
-    var reference by remember(project.id, request) {
+    var reference by remember(project.id, groupId, request) {
         mutableStateOf(request?.audio?.takeIf { it in audio } ?: saved.reference ?: selected.keys.sorted().firstOrNull())
     }
     var choosingReference by remember { mutableStateOf(false) }
+    var referencePreview by remember { mutableStateOf<String?>(null) }
     var choosingAngle by remember { mutableStateOf<String?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
-    val angleOptions = (selected.values.toSet() + ((selected.values.maxOrNull() ?: 0) + 1)).sorted()
-    val referenceOptions = selected.keys.sorted() + audio.filter { it !in selected }
+    var applying by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val usedAngles = selected.entries.filter { it.key !in configuredCutaways }.map { it.value }.toSet()
+    val nextAngle = generateSequence(1) { it + 1 }.first { it !in usedAngles }
+    val angleOptions = (usedAngles + nextAngle).sorted()
+    val referenceOptions = selected.keys.filter { it !in configuredCutaways }.sorted() +
+        audio.filter { it !in selected } + listOfNotNull(saved.reference?.takeIf { it !in saved.cameras && it !in audio })
     val master = reference?.takeIf { it in referenceOptions }
     val chosen = selected.keys.toSet()
-    val missing = remember(chosen, available) { chosen.filter { it !in available }.sorted() }
-    val results = remember(videos, missing, query) {
-        val terms = query.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-        (missing + videos.map { it.name }).filter { name -> terms.all { name.contains(it, ignoreCase = true) } }
+    val existingAngles = remember(group?.montage?.takes, addCutaways) {
+        if (addCutaways) group?.montage?.takes.orEmpty().filterNot { it.cutaway }.map { it.file }.toSet() else emptySet()
     }
+    val visibleChosen = chosen - existingAngles
+    var focused by remember { mutableStateOf<String?>(null) }
+    val orderedChosen = remember { visibleChosen }
+    val missing = remember(orderedChosen, available) { orderedChosen.filter { it !in available }.sorted() }
+    val results = remember(videos, missing, query, orderedChosen, existingAngles) {
+        val terms = query.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        (missing + videos.map { it.name }).filter { name -> name !in existingAngles && terms.all { name.contains(it, ignoreCase = true) } }
+            .sortedBy { it !in orderedChosen }
+    }
+    val firstUnselected = remember(results, orderedChosen) { results.firstOrNull { it !in orderedChosen } }
     val listState = rememberLazyListState()
+    val focusManager = LocalFocusManager.current
+    val listHeight = (LocalConfiguration.current.screenHeightDp - 300).coerceIn(120, 288).dp
+    val firstPage = remember { results.take(6).mapNotNull { available[it] } }
+    var readyTiles by remember { mutableStateOf(firstPage.all { it.kind == MediaKind.AUDIO || vm.cachedTileImage(it) != null }) }
+    LaunchedEffect(firstPage) {
+        if (!readyTiles) {
+            coroutineScope { firstPage.filter { it.kind != MediaKind.AUDIO }.map { async { vm.tileImage(it) } }.awaitAll() }
+            readyTiles = true
+        }
+    }
+    LaunchedEffect(query) { focused = null }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.layoutInfo.visibleItemsInfo.map { it.key }.toSet() }.collect { visible ->
+            if (visible.isNotEmpty() && focused?.let { it !in visible } == true) focused = null
+        }
+    }
+    var loadMissingTiles by remember(listState) { mutableStateOf(false) }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }.collectLatest { scrolling ->
+            loadMissingTiles = false
+            if (!scrolling) {
+                delay(100)
+                loadMissingTiles = true
+            }
+        }
+    }
     fun close() {
-        vm.closeMulticamPicker(project, selected.toMap(), reference)
+        if (!addMedia) vm.closeMulticamPicker(project)
         onDismiss()
     }
     fun toggle(name: String, checked: Boolean) {
+        if (applying) return
         if (checked) {
-            selected[name] = (selected.values.maxOrNull() ?: 0) + 1
-            if (reference == null) reference = name
+            selected[name] = nextAngle
+            if (addCutaways) configuredCutaways[name] = true
+            else if (reference == null) reference = name
         } else {
             selected.remove(name)
-            if (reference == name) reference = selected.keys.sorted().firstOrNull()
+            configuredCutaways.remove(name)
+            if (reference == name) reference = null
         }
     }
     fun synchronise(reset: Boolean) {
         val currentMaster = master ?: return
-        vm.buildMulticam(project, selected.toMap(), currentMaster, reset = reset)
+        vm.buildMulticam(project, selected.toMap(), currentMaster, reset = reset, groupId = groupId,
+            name = nameDraft, cutaways = configuredCutaways.keys.toSet())
         close()
     }
-    val ready = master != null && selected.values.toSet().size >= 2 && missing.isEmpty() && vm.multicamProgress == null
-    ModalBottomSheet(onDismissRequest = ::close) {
+    fun applyComposition(checkImpact: Boolean, sync: Boolean = false) {
+        if (applying) return
+        if (groupId != null && checkImpact) {
+            if (master != group?.montage?.referenceFile) {
+                confirmReset = true
+                return
+            }
+            val impact = vm.multicamCompositionImpact(project, groupId, selected.toMap(), configuredCutaways.keys.toSet())
+            if (impact.isNotEmpty()) {
+                affectedShots = impact
+                syncAfterConfirm = sync
+                return
+            }
+        }
+        if (groupId == null || sync || master != group?.montage?.referenceFile) synchronise(false)
+        else {
+            val name = nameDraft
+            val cameras = selected.toMap()
+            val cutaways = configuredCutaways.keys.toSet()
+            focused = null
+            applying = true
+            scope.launch {
+                try {
+                    if (vm.applyMulticamMembers(groupId, name, cameras, cutaways)) close()
+                    else vm.message = tr("Проект изменился во время синхронизации", "The project changed during synchronisation")
+                } finally {
+                    applying = false
+                }
+            }
+        }
+    }
+    val ready = !applying && master != null && selected.isNotEmpty() && missing.isEmpty() && vm.multicamProgress == null
+    val canApply = !applying && group != null && master != null && vm.multicamProgress == null &&
+        (master == group.montage.referenceFile || ready)
+    PickerSheet(onDismiss = { if (!applying) close() }) {
         Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 20.dp)) {
-            Text(tr("Мультикам", "Multicam"), style = MaterialTheme.typography.titleLarge)
-            Text(tr("Выбери записи и назначь один номер файлам с одной камеры.",
+            Text(when {
+                addCutaways -> tr("Добавить перебивки", "Add cutaways")
+                addMedia -> tr("Добавить файлы", "Add files")
+                else -> tr("Мультикам", "Multicam")
+            }, style = MaterialTheme.typography.titleLarge)
+            if (onAddSolid != null) TextButton(onAddSolid) { Text(tr("Однотонный клип", "Solid clip")) }
+            if (!addMedia && !addCutaways) Text(tr("Выбери записи и назначь один номер файлам с одной камеры.",
                 "Select recordings and give files from the same camera the same angle."),
                 style = MaterialTheme.typography.bodySmall)
+            if (!addMedia && !addCutaways) OutlinedTextField(
+                nameDraft, { nameDraft = it }, modifier = Modifier.fillMaxWidth(),
+                label = { Text(tr("Название группы", "Group name")) }, singleLine = true,
+            )
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it; choosingAngle = null },
                 label = { Text(tr("Поиск по названию", "Search by name")) },
                 leadingIcon = { Icon(Icons.Filled.Search, null) },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).onFocusChanged {
+                    if (it.isFocused) focused = null
+                },
             )
-            Text(tr("%s шт.", "%s items").format(chosen.size), style = MaterialTheme.typography.labelMedium)
+            Text(tr("%s шт.", "%s items").format(visibleChosen.size), style = MaterialTheme.typography.labelMedium)
             if (results.isEmpty()) Text(tr("Ничего не найдено", "No results"), style = MaterialTheme.typography.bodySmall)
-            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 310.dp), state = listState) {
+            Column(Modifier.fillMaxWidth().height(listHeight)) {
+            if (!readyTiles) LinearProgressIndicator(Modifier.fillMaxWidth())
+            else {
+            LazyColumn(Modifier.fillMaxWidth().weight(1f), state = listState) {
                 items(results, key = { it }) { name ->
+                    if (name == results.firstOrNull() && name in orderedChosen) {
+                        Text(tr("Выбранные", "Selected"),
+                            style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(vertical = 5.dp))
+                    }
+                    if (name == firstUnselected && results.firstOrNull() in orderedChosen) {
+                        HorizontalDivider(Modifier.padding(vertical = 5.dp))
+                    }
                     val file = available[name]
                     val angle = selected[name]
                     Row(Modifier.fillMaxWidth().height(56.dp), verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(angle != null, onCheckedChange = { toggle(name, it) })
-                        Row(Modifier.weight(1f).clickable { toggle(name, angle == null) },
+                        Row(Modifier.weight(1f).clickable(enabled = !applying && file != null && file.kind != MediaKind.PHOTO) {
+                            focusManager.clearFocus()
+                            focused = if (focused == name) null else name
+                        },
                             verticalAlignment = Alignment.CenterVertically) {
-                            MulticamPickerThumbnail(vm, file, listState)
+                            if (focused == name && file != null && file.kind == MediaKind.VIDEO) {
+                                PickerPlayback(vm, file) { focused = null }
+                            } else {
+                                MulticamPickerThumbnail(vm, file, loadMissingTiles)
+                                if (focused == name && file?.kind == MediaKind.AUDIO) {
+                                    PickerPlayback(vm, file) { focused = null }
+                                }
+                            }
                             Column(Modifier.padding(start = 8.dp)) {
                                 Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.bodyMedium)
@@ -171,49 +360,111 @@ internal fun MulticamSetup(vm: CameraController, project: Project, onDismiss: ()
                                 else buildList {
                                     file.created?.let { add(it.toLocalDate().toString() + " " + it.toLocalTime().toString().take(5)) }
                                     file.durationSec?.takeIf { it > 0 }?.let { add(formatDuration(it)) }
-                                    if (name in configuredCutaways) add(tr("Перебивка", "Cutaway"))
+                                    if (!addCutaways && name in configuredCutaways) add(tr("Перебивка", "Cutaway"))
                                 }.joinToString(" · ")
                                 if (details.isNotEmpty()) Text(details, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
-                        if (angle != null) Box {
-                            TextButton({ choosingAngle = name }) { Text(cameraLabel(angle)) }
+                        if (!addMedia && !addCutaways && angle != null) Box {
+                            TextButton({ choosingAngle = name }) {
+                                Text(if (name in configuredCutaways) tr("Перебивка", "Cutaway") else cameraLabel(angle))
+                            }
                             if (choosingAngle == name) DropdownMenu(expanded = true, onDismissRequest = { choosingAngle = null }) {
                                 angleOptions.forEach { number ->
                                     DropdownMenuItem(text = { Text(cameraLabel(number)) }, onClick = {
                                         selected[name] = number
+                                        configuredCutaways.remove(name)
                                         choosingAngle = null
                                     })
                                 }
+                                if (name != reference) DropdownMenuItem(
+                                    text = { Text(tr("Перебивка", "Cutaway")) }, onClick = {
+                                        configuredCutaways[name] = true
+                                        choosingAngle = null
+                                    },
+                                )
                             }
                         }
                     }
                 }
             }
+            }
+            }
             HorizontalDivider()
+            if (applying) LinearProgressIndicator(Modifier.fillMaxWidth())
+            if (addMedia) FilledTonalButton({
+                vm.addToProject(project, videos.filter { it.name in selected })
+                close()
+            }, enabled = selected.isNotEmpty()) { Text(tr("В проект", "Add to project")) }
+            else if (addCutaways) {
+                FilledTonalButton({ applyComposition(true) }, enabled = canApply) { Text(tr("Применить", "Apply")) }
+            } else {
             Box {
-                TextButton({ choosingReference = true }, enabled = referenceOptions.isNotEmpty()) {
+                TextButton({ focused = null; choosingReference = true }, enabled = !applying && referenceOptions.isNotEmpty()) {
                     Text(tr("Основной звук", "Reference sound") + " · " + master.orEmpty(),
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (choosingReference) DropdownMenu(expanded = true, onDismissRequest = { choosingReference = false }) {
+                if (choosingReference) DropdownMenu(expanded = true, onDismissRequest = {
+                    referencePreview = null
+                    choosingReference = false
+                }) {
+                    val playingFile = audioFiles.firstOrNull { it.name == referencePreview }
+                    if (playingFile != null) PickerPlayback(vm, playingFile) { referencePreview = null }
                     referenceOptions.forEach { name ->
-                        DropdownMenuItem(text = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) }, onClick = {
-                            reference = name
-                            choosingReference = false
-                        })
+                        val canPreview = name in audio
+                        DropdownMenuItem(
+                            text = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            trailingIcon = if (canPreview) ({
+                                val playing = name == referencePreview
+                                IconButton({ referencePreview = if (playing) null else name }) {
+                                    Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                        if (playing) tr("Пауза", "Pause") else tr("Воспроизвести", "Play"))
+                                }
+                            }) else null,
+                            onClick = {
+                                referencePreview = null
+                                reference = name
+                                choosingReference = false
+                            },
+                        )
                     }
                 }
             }
-            FilledTonalButton({ synchronise(reset = false) }, enabled = ready) {
-                Text(tr("Синхронизировать", "Synchronise"))
+            Row {
+                if (group != null) FilledTonalButton({ applyComposition(true) }, enabled = canApply) {
+                    Text(tr("Применить", "Apply"))
+                }
+                TextButton({ applyComposition(checkImpact = true, sync = true) }, enabled = ready) {
+                    Text(tr("Синхронизировать", "Synchronise"))
+                }
             }
-            if (project.multicam != null) TextButton({ confirmReset = true }, enabled = ready) {
+            if (group != null) TextButton({ confirmReset = true }, enabled = ready) {
                 Text(tr("Синхронизировать со сбросом", "Reset and synchronise"))
+            }
             }
         }
     }
+    if (affectedShots.isNotEmpty()) AlertDialog(
+        onDismissRequest = { affectedShots = emptyList() },
+        title = { Text(tr("Изменить состав группы?", "Change group members?")) },
+        text = {
+            val masterClip = group?.let(project::masterFor)
+            val from = masterClip?.fromMs ?: 0L
+            val ranges = affectedShots.take(6).joinToString(" · ") { shot ->
+                val start = formatDuration(((shot.start - from).coerceAtLeast(0L) / 1_000L).toInt())
+                val end = formatDuration(((shot.end - from).coerceAtLeast(0L) / 1_000L).toInt())
+                "$start–$end"
+            }
+            Text(tr("Планы, которые потеряют ракурс: %s", "Shots losing their angle: %s").format(affectedShots.size) +
+                "\n" + ranges + if (affectedShots.size > 6) " …" else "")
+        },
+        confirmButton = { TextButton({
+            affectedShots = emptyList()
+            applyComposition(checkImpact = false, sync = syncAfterConfirm)
+        }) { Text(tr("Применить", "Apply")) } },
+        dismissButton = { TextButton({ affectedShots = emptyList() }) { Text(tr("Отмена", "Cancel")) } },
+    )
     if (confirmReset) {
         AlertDialog(
             onDismissRequest = { confirmReset = false },
@@ -232,18 +483,153 @@ internal fun MulticamSetup(vm: CameraController, project: Project, onDismiss: ()
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MulticamPickerThumbnail(vm: CameraController, file: CameraFile?, listState: LazyListState) {
-    val thumb by produceState<ImageBitmap?>(null, file, vm.conn, listState) {
-        if (file == null) return@produceState
-        snapshotFlow { listState.isScrollInProgress }.collectLatest { scrolling ->
-            if (!scrolling && value == null) {
-                delay(100)
-                value = vm.thumbnail(file)
+internal fun PickerSheet(onDismiss: () -> Unit, content: @Composable () -> Unit) {
+    Dialog(onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect { window?.setGravity(android.view.Gravity.BOTTOM) }
+        var drag by remember { mutableStateOf(0f) }
+        Surface(Modifier.fillMaxWidth().offset { IntOffset(0, drag.roundToInt()) },
+            shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            Column {
+                Box(Modifier.fillMaxWidth().height(36.dp).pointerInput(onDismiss) {
+                    detectVerticalDragGestures(
+                        onDragEnd = { if (drag > 64.dp.toPx()) onDismiss(); drag = 0f },
+                        onDragCancel = { drag = 0f },
+                    ) { change, delta ->
+                        change.consume()
+                        drag = (drag + delta).coerceAtLeast(0f)
+                    }
+                }, contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(36.dp, 4.dp).background(MaterialTheme.colorScheme.onSurfaceVariant,
+                        androidx.compose.foundation.shape.RoundedCornerShape(2.dp)))
+                }
+                content()
             }
         }
     }
-    Box(Modifier.size(54.dp, 36.dp).background(MaterialTheme.colorScheme.surfaceVariant),
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@Composable
+internal fun PickerPlayback(vm: CameraController, file: CameraFile, range: LongRange? = null,
+                            onFinished: (() -> Unit)? = null, onFocusLost: () -> Unit) {
+    val view = LocalView.current
+    val lost by rememberUpdatedState(onFocusLost)
+    val finished by rememberUpdatedState(onFinished)
+    val sources = remember(file, vm.conn, range) { vm.pickerPlaybackSources(file, includeSample = range == null) }
+    var attempt by remember(sources) { mutableStateOf(0) }
+    var sample by remember(sources) { mutableStateOf<String?>(null) }
+    val canMakeSample = range == null && file.isOnPhone && file.kind == MediaKind.VIDEO
+    val uri = sources.getOrNull(attempt) ?: sample?.takeIf { attempt == sources.size }
+    val currentAttempt = attempt
+    val next: () -> Unit = { if (attempt == currentAttempt) attempt++ }
+    val failed = attempt > sources.size || attempt == sources.size && !canMakeSample
+    LaunchedEffect(failed) { if (failed) finished?.invoke() }
+    LaunchedEffect(attempt, sources) {
+        if (attempt == sources.size && canMakeSample && sample == null) {
+            val prepared = vm.preparePickerSample(file)
+            if (prepared == null || prepared in sources) attempt++ else sample = prepared
+        }
+    }
+    DisposableEffect(view) {
+        val observer = view.viewTreeObserver
+        val focusListener = android.view.ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+            if (!hasFocus) lost()
+        }
+        observer.addOnWindowFocusChangeListener(focusListener)
+        onDispose {
+            if (observer.isAlive) observer.removeOnWindowFocusChangeListener(focusListener)
+        }
+    }
+    if (file.kind == MediaKind.VIDEO) {
+        Box(Modifier.size(82.dp, 46.dp), contentAlignment = Alignment.Center) {
+            if (uri == null) {
+                MulticamPickerThumbnail(vm, file, loadMissingTiles = true)
+                if (failed) Icon(Icons.Filled.Warning, tr("Предпросмотр недоступен", "Preview unavailable"),
+                    Modifier.size(19.dp), tint = MaterialTheme.colorScheme.error)
+                else CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
+            } else PickerPlayer(vm, file, uri, range, onNext = next, onFinished = { finished?.invoke() })
+        }
+    } else if (uri != null) PickerPlayer(vm, file, uri, range, onNext = next, onFinished = { finished?.invoke() })
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@Composable
+private fun PickerPlayer(vm: CameraController, file: CameraFile, uri: String, range: LongRange?,
+                         onNext: () -> Unit, onFinished: () -> Unit) {
+    val context = LocalContext.current
+    val next by rememberUpdatedState(onNext)
+    val finished by rememberUpdatedState(onFinished)
+    var firstFrame by remember(uri) { mutableStateOf(false) }
+    val player = remember(uri, vm.conn) {
+        val upstream = vm.previewSource()
+        val data = if (upstream == null) DefaultDataSource.Factory(context) else DefaultDataSource.Factory(context, upstream)
+        val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+        ExoPlayer.Builder(context, renderers).setMediaSourceFactory(DefaultMediaSourceFactory(data)).build()
+    }
+    DisposableEffect(player, uri, range) {
+        val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() { firstFrame = true }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED) {
+                    if (range != null) player.pause()
+                    finished()
+                }
+            }
+            override fun onPlayerError(error: PlaybackException) {
+                vm.log("предпросмотр выбора ${file.name}: ${error.errorCodeName} ${error.cause?.message.orEmpty()}")
+                next()
+            }
+        }
+        player.addListener(listener)
+        val item = MediaItem.Builder().setUri(uri)
+        if (range != null) item.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
+            .setStartPositionMs(range.first).setEndPositionMs(range.last + 1L).build())
+        player.setMediaItem(item.build())
+        player.prepare()
+        player.playWhenReady = true
+        onDispose {
+            player.removeListener(listener)
+            player.release()
+        }
+    }
+    LaunchedEffect(player, firstFrame) {
+        if (file.kind == MediaKind.VIDEO && !firstFrame) {
+            delay(7_000L)
+            vm.log("предпросмотр выбора ${file.name}: нет первого кадра")
+            next()
+        }
+    }
+    if (file.kind == MediaKind.VIDEO) {
+        AndroidView(
+            factory = {
+                (android.view.LayoutInflater.from(it).inflate(app.goultra.transfer.R.layout.picker_video_preview, null) as PlayerView)
+                    .apply { isClickable = false; isFocusable = false }
+            },
+            update = { it.player = player },
+            onRelease = { it.player = null },
+            modifier = Modifier.size(82.dp, 46.dp),
+        )
+        if (!firstFrame) {
+            MulticamPickerThumbnail(vm, file, loadMissingTiles = true)
+            CircularProgressIndicator(Modifier.size(17.dp), strokeWidth = 2.dp)
+        }
+    }
+}
+
+@Composable
+internal fun MulticamPickerThumbnail(vm: CameraController, file: CameraFile?, loadMissingTiles: Boolean) {
+    val look = file?.let { vm.lookKeys[it.name] }
+    val thumb by produceState(file?.let(vm::cachedTileImage), file, look, vm.conn, loadMissingTiles) {
+        if (file != null && file.kind != MediaKind.AUDIO) {
+            val cached = vm.cachedTileImage(file)
+            if (cached != null) value = cached
+            else if (loadMissingTiles) value = vm.tileImage(file)
+        }
+    }
+    Box(Modifier.size(82.dp, 46.dp).background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center) {
         val frame = thumb
         if (frame != null) Image(frame, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -276,31 +662,30 @@ internal fun MulticamControls(
     onResult: () -> Unit,
     onSeek: (Long) -> Unit,
     onExpand: () -> Unit,
+    movingCut: Boolean,
+    onMovingCut: (Boolean) -> Unit,
 ) {
     val shots = remember(group, master.fromMs, master.sourceEndMs) {
         group.shots(master.fromMs, master.sourceEndMs)
     }
-    val at = master.sourceAt(clock)
+    val at = master.sourceAt(clock).coerceAtMost(master.sourceEndMs - 1L)
     val selectedTime = selectedShotAt?.takeIf(master::contains)?.let(master::sourceAt)
     val selectedShot = shots.firstOrNull { selectedTime != null && selectedTime in it.start until it.end }
     val cursorShot = shots.firstOrNull { at in it.start until it.end }
     val shot = selectedShot ?: cursorShot
-    val alternate = cursorShot?.let { group.anglesFor(it.start, it.end).filterNot { angle -> angle == it.camera } }.orEmpty()
-    val cut = cursorShot?.takeIf { at - it.start >= 100 && it.end - at >= 100 }?.let { current ->
-        group.anglesFor(at, current.end).firstOrNull { it != current.camera }
-    }
-    val pairs = remember(shots) { shots.zipWithNext().filter { (left, right) ->
-        left.camera != null && right.camera != null && left.camera != right.camera
-    } }
+    val alternate = shot?.let { group.anglesFor(it.start, it.end).filterNot { angle -> angle == it.camera } }.orEmpty()
+    val cut = cursorShot?.let { group.cutAt(it, at) }
+    val pairs = remember(group, shots) { shots.zipWithNext().filter { (left, right) -> group.isCutBoundary(left, right) } }
     var boundary by remember { mutableStateOf<Long?>(null) }
-    var movingCut by remember { mutableStateOf(false) }
+    var movedSelection by remember { mutableStateOf<Long?>(null) }
     var angles by remember { mutableStateOf(false) }
     val pair = pairs.firstOrNull { it.second.start == boundary }
     fun edgeOf(current: Multicam.Shot): Long? =
-        pairs.firstOrNull { it.second == current }?.second?.start
-            ?: pairs.firstOrNull { it.first == current }?.second?.start
+        pairs.asSequence().filter { it.first == current || it.second == current }.map { it.second.start }
+            .minByOrNull { abs(it - (selectedTime ?: at)) }
     LaunchedEffect(selectedShotAt) {
-        if (movingCut) boundary = selectedShot?.let(::edgeOf)
+        if (movingCut && selectedShotAt != movedSelection) boundary = selectedShot?.let(::edgeOf)
+        movedSelection = null
     }
     val highlight = if (expanded) shot?.let {
         MulticamHighlight(master.projectAt(it.start), master.projectAt(it.end), pair?.second?.start?.let(master::projectAt))
@@ -312,7 +697,9 @@ internal fun MulticamControls(
         vm.editMulticam { it.roll(left, right, to) }
         boundary = to
         val selected = if (shot == left) left.start + (to - left.start) / 2 else to + (right.end - to) / 2
-        onShotSelected(master.projectAt(selected))
+        val projectTime = master.projectAt(selected)
+        if (projectTime != selectedShotAt) movedSelection = projectTime
+        onShotSelected(projectTime)
         onSeek(master.projectAt(to))
     }
     Row(
@@ -323,27 +710,26 @@ internal fun MulticamControls(
         TextButton({
             onExpand()
             boundary = null
-            movingCut = false
+            onMovingCut(false)
             if (!expanded && !master.contains(clock)) onSeek(master.startMs)
         }) {
-            Text(if (expanded) tr("Готово", "Done") else tr("Править ракурсы", "Edit angles"))
+            Text(tr("Готово", "Done"))
         }
         if (expanded) {
             if (audition != null) TextButton(onResult) { Text(tr("Монтаж", "Montage")) }
             TextButton(onClick = {
-                val current = cursorShot ?: return@TextButton
-                val angle = cut ?: return@TextButton
-                vm.editMulticam { it.replaceShot(at, current.end, angle) }
+                val (angle, until) = cut ?: return@TextButton
+                vm.editMulticam { it.replaceShot(at, until, angle) }
                 onResult()
             }, enabled = !playing && cut != null) { Text(tr("Склейка", "Cut")) }
             TextButton(onClick = {
-                movingCut = !movingCut
-                boundary = if (movingCut) shot?.let(::edgeOf) else null
+                onMovingCut(!movingCut)
+                boundary = if (!movingCut) shot?.let(::edgeOf) else null
                 boundary?.let {
                     onSeek(master.projectAt(it))
                     onResult()
                 }
-            }, enabled = movingCut || !playing && pairs.isNotEmpty() && master.contains(clock)) {
+            }, enabled = movingCut || !playing && shot?.let(::edgeOf) != null && master.contains(clock)) {
                 Text(tr("Сдвиг склейки", "Move cut"))
             }
             Box {
@@ -353,7 +739,7 @@ internal fun MulticamControls(
                 DropdownMenu(expanded = angles, onDismissRequest = { angles = false }) {
                     alternate.forEach { camera ->
                         DropdownMenuItem(text = { Text(cameraLabel(camera)) }, onClick = {
-                            cursorShot?.let { current -> vm.editMulticam { it.replaceShot(current.start, current.end, camera) } }
+                            shot?.let { current -> vm.editMulticam { it.replaceShot(current.start, current.end, camera) } }
                             onResult()
                             angles = false
                         })
@@ -440,11 +826,12 @@ private fun MulticamReviewActions(vm: CameraController, group: Multicam, master:
         }
         if (take.startMs != null) TextButton({ prepare(ReviewAction.Whole) }) {
             Text(tr("Оставить целым файлом", "Keep the full file"))
-        } else TextButton({
+        }
+        TextButton({
             manualStart = master.sourceAt(clock()).coerceIn(master.fromMs, master.sourceEndMs - 1)
             prepare(ReviewAction.AtPlayhead)
         }) {
-            Text(tr("Поставить у курсора", "Place at playhead"))
+            Text(tr("Начало ракурса сюда", "Set angle start here"))
         }
         if (take.lengthMs >= 500L && take.file != group.referenceFile) TextButton({ prepare(ReviewAction.Cutaway) }) {
             Text(tr("Использовать как перебивку", "Use as cutaway"))
@@ -480,6 +867,9 @@ internal fun MulticamRows(
     onResult: () -> Unit,
     onSeekResult: (Long) -> Unit,
     onDraggingChange: (Boolean) -> Unit,
+    onCutawayLibrary: () -> Unit,
+    onEditCutaway: (MulticamCutaway, Long) -> Unit,
+    rowScale: Float = 1f,
     modifier: Modifier = Modifier,
 ) {
     val colors = listOf(MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.tertiary,
@@ -487,6 +877,8 @@ internal fun MulticamRows(
     val bg = MaterialTheme.colorScheme.surfaceVariant
     val line = MaterialTheme.colorScheme.onSurface
     val reviewColor = MaterialTheme.colorScheme.onTertiaryContainer
+    val cutawayText = MaterialTheme.typography.labelSmall.copy(color = line)
+    val labels = rememberTextMeasurer()
     val shown by rememberUpdatedState(audition)
     val inspect by rememberUpdatedState(onInspect)
     val layout by rememberUpdatedState(geometry)
@@ -494,27 +886,27 @@ internal fun MulticamRows(
     val result by rememberUpdatedState(onResult)
     val seekResult by rememberUpdatedState(onSeekResult)
     val draggingChange by rememberUpdatedState(onDraggingChange)
+    val editCutaway by rememberUpdatedState(onEditCutaway)
     var reviewId by remember(group.referenceFile) { mutableStateOf<String?>(null) }
     val selectedReview = group.takes.firstOrNull { it.id == reviewId && !it.cutaway && (it.needsReview || it.startMs == null) }
     val origin = master.startMs - master.fromMs
-    val files = remember(group.takes) { group.takes.map { it.file }.distinct() }
+    val files = remember(group.takes) { group.takes.filterNot { it.cutaway }.map { it.file }.distinct() }
     val peaks = remember(files, vm.musicVersion) { files.associateWith(vm::multicamPeaks) }
 
     Column(modifier) {
-        group.cameras.forEachIndexed { index, camera ->
-            val color = colors[index % colors.size]
-            val takes = group.takes.filter { it.camera == camera }
-            val cutaways = takes.filter { it.cutaway }
-            val inserts = group.cutaways.filter { cut -> cutaways.any { it.file == cut.file } }
-            val placed = takes.filter { !it.cutaway && !it.needsReview && it.startMs != null }
-            val pendingReviews = takes.filter { !it.cutaway && (it.needsReview || it.startMs == null) }
+        val cameras = group.takes.filterNot { it.cutaway }.map { it.camera }.distinct().sorted()
+        (listOf(null) + cameras).forEachIndexed { index, camera ->
+            val color = if (camera == null) MaterialTheme.colorScheme.tertiary else colors[(index - 1) % colors.size]
+            val takes = group.takes.filter { !it.cutaway && it.camera == camera }
+            val inserts = if (camera == null) group.cutaways else emptyList()
+            val placed = takes.filter { !it.needsReview && it.startMs != null }
+            val pendingReviews = takes.filter { it.needsReview || it.startMs == null }
             val review = selectedReview?.takeIf { it.camera == camera }
             val previewParts = remember(review) { review?.confirmedSpans().orEmpty() }
             val audible = placed.firstOrNull { it.id == audition }
             val label = review?.file ?: audible?.file
             var pendingDrag by remember(camera, placed) { mutableStateOf<Pair<String, Long>?>(null) }
             var draggingCutaway by remember(camera, inserts) { mutableStateOf<Pair<MulticamCutaway, Long>?>(null) }
-            var selectedCutaway by remember(camera) { mutableStateOf<String?>(null) }
             fun toggle(take: MulticamTake) {
                 if (reviewId == take.id) reviewId = null else {
                     reviewId = take.id
@@ -523,6 +915,12 @@ internal fun MulticamRows(
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
+                if (camera == null) {
+                    TextButton(onCutawayLibrary) {
+                        Icon(Icons.Filled.Movie, null, Modifier.size(18.dp), tint = color)
+                        Text(tr("Перебивки", "Cutaways"), Modifier.padding(start = 6.dp), color = color)
+                    }
+                } else {
                 Text(cameraLabel(camera), style = MaterialTheme.typography.labelMedium)
                 if (audible != null) Icon(Icons.AutoMirrored.Filled.VolumeUp, tr("Звук", "Sound"),
                     Modifier.padding(start = 4.dp).size(14.dp), tint = color)
@@ -538,8 +936,11 @@ internal fun MulticamRows(
                         }
                     }
                 }
+                }
             }
-            if (placed.isNotEmpty() || pendingReviews.isNotEmpty() || inserts.isNotEmpty()) Box(Modifier.fillMaxWidth().height(40.dp).clipToBounds()) {
+            if (camera == null || placed.isNotEmpty() || pendingReviews.isNotEmpty()) Box(
+                Modifier.fillMaxWidth().height(40.dp * rowScale).clipToBounds(),
+            ) {
                 Canvas(Modifier.matchParentSize().pointerInput(placed, pendingReviews, inserts, master, review?.id) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -577,6 +978,7 @@ internal fun MulticamRows(
                                 reviewId = null
                                 result()
                                 seekResult(at)
+                                editCutaway(insert, at)
                             } else if (take != null) {
                                 reviewId = null
                                 inspect(take, at)
@@ -662,6 +1064,13 @@ internal fun MulticamRows(
                         drawRect(color.copy(alpha = if (cut.manual || draggingCutaway?.first == cut) 0.64f else 0.37f),
                             Offset(left, 6.dp.toPx()), bar)
                         drawRect(color, Offset(left, 6.dp.toPx()), bar, style = Stroke(1.dp.toPx()))
+                        val inset = 4.dp.toPx()
+                        if (right - left >= 24.dp.toPx()) {
+                            val label = labels.measure(cut.file.substringBeforeLast('.'), cutawayText,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                constraints = Constraints(maxWidth = (right - left - 2 * inset).toInt()))
+                            drawText(label, topLeft = Offset(left + inset, (size.height - label.size.height) / 2f))
+                        }
                     }
                     if (review != null) {
                         val dashed = Stroke(2.dp.toPx(),
@@ -682,31 +1091,6 @@ internal fun MulticamRows(
                     }
                     val x = g.rawX(clock(), scrollX)
                     if (x in 0f..size.width) drawLine(line, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
-                }
-            }
-            if (cutaways.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text(tr("Перебивка", "Cutaway"), color = color, style = MaterialTheme.typography.labelMedium)
-                cutaways.forEach { take ->
-                    Box {
-                        TextButton({ selectedCutaway = take.id }) { Text(take.file, maxLines = 1) }
-                        if (selectedCutaway == take.id) DropdownMenu(expanded = true, onDismissRequest = { selectedCutaway = null }) {
-                            DropdownMenuItem(
-                                text = { Text(tr("Поставить у курсора", "Place at playhead")) },
-                                enabled = master.contains(clock()),
-                                onClick = {
-                                    selectedCutaway = null
-                                    vm.placeMulticamCutaway(take.id, clock())
-                                    onResult()
-                                },
-                            )
-                            DropdownMenuItem(text = { Text(tr("Вернуть в синхронизацию", "Return to sync")) }, onClick = {
-                                selectedCutaway = null
-                                vm.reopenMulticamCutaway(take.id)
-                                onResult()
-                            })
-                        }
-                    }
                 }
             }
             if (review != null) MulticamReviewActions(vm, group, master, review, clock) {

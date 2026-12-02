@@ -72,6 +72,9 @@ internal fun fitZoom(totalMs: Long, widthPx: Float, edgePx: Float): Float {
     return if (totalMs <= 0L) 0f else room / totalMs
 }
 
+internal fun verticalZoomScroll(scrollPx: Float, focusY: Float, scale: Float): Float =
+    ((scrollPx + focusY) * scale - focusY).coerceAtLeast(0f)
+
 /** Each piece's start in project ms, in the project's own order. */
 internal fun startsOf(clips: List<ProjectClip>): List<Long> {
     var at = 0L
@@ -84,20 +87,28 @@ internal fun endTrimScrollLimit(geometry: TimelineGeometry, clip: ProjectAudioCl
     (2 * geometry.edgePx + maxOf(geometry.totalMs, clip.projectAt(clip.source.lengthMs)) * geometry.pxPerMs -
         geometry.widthPx).coerceAtLeast(0f)
 
-internal fun editAudio(clip: ProjectAudioClip, edit: AudioEdit, deltaMs: Long): ProjectAudioClip {
+internal fun editAudio(clip: ProjectAudioClip, edit: AudioEdit, deltaMs: Long, anchoredStart: Boolean = false): ProjectAudioClip {
     if (deltaMs == 0L || clip.durationMs <= 0L) return clip
     val minimum = minOf(25L, clip.durationMs)
     return when (edit) {
         AudioEdit.MOVE -> clip.copy(startMs = (clip.startMs + deltaMs).coerceAtLeast(0L))
         AudioEdit.START -> {
-            val from = (clip.fromMs + deltaMs).coerceIn(maxOf(0L, clip.fromMs - clip.startMs), clip.sourceEndMs - minimum)
-            clip.copy(startMs = clip.startMs + from - clip.fromMs, fromMs = from)
+            val earliest = if (anchoredStart) 0L else maxOf(0L, clip.fromMs - clip.startMs)
+            val from = (clip.fromMs + deltaMs).coerceIn(earliest, clip.sourceEndMs - minimum)
+            val start = if (anchoredStart) clip.startMs else clip.startMs + from - clip.fromMs
+            clip.copy(startMs = start, fromMs = from)
         }
         AudioEdit.END -> {
             val end = (clip.sourceEndMs + deltaMs).coerceIn(clip.fromMs + minimum, clip.source.lengthMs)
             if (end == clip.sourceEndMs) clip else clip.copy(toMs = end.takeUnless { it == clip.source.lengthMs })
         }
     }
+}
+
+/** During a head trim, draw the new edge against the original source positions. Saving rebases the group to zero. */
+internal fun previewMulticamHead(clip: ProjectAudioClip, deltaMs: Long): ProjectAudioClip {
+    val trimmed = editAudio(clip, AudioEdit.START, deltaMs, anchoredStart = true)
+    return trimmed.copy(startMs = clip.startMs + trimmed.fromMs - clip.fromMs)
 }
 
 internal fun typicalBeatSpacing(beats: List<Long>): Long {

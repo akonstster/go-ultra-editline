@@ -90,6 +90,7 @@ object ProjectSound {
         open: (String) -> ClipAudio.PcmSource?,
         position: Long = 0,
         private val mixPreview: ((ByteBuffer, Long) -> Unit)? = null,
+        clipLevels: (() -> Map<String, Double>)? = null,
     ) : java.io.Closeable {
         private val dataBytes = lengthMs * (RATE / 1000L) * FRAME_BYTES
         val length = WAVE_HEADER_BYTES + dataBytes
@@ -101,7 +102,7 @@ object ProjectSound {
             put("data".toByteArray()).putInt(dataBytes.toInt())
         }.array()
         private val dataStart = (position - WAVE_HEADER_BYTES).coerceAtLeast(0L)
-        private val track = LaneReader(clips, open, dataStart / FRAME_BYTES)
+        private val track = LaneReader(clips, open, dataStart / FRAME_BYTES, clipLevels)
         private val samples = FloatArray(CHUNK * CHANNELS)
         private val pcm = ByteBuffer.allocate(CHUNK * FRAME_BYTES).order(ByteOrder.LITTLE_ENDIAN).apply { limit(0) }
         private var at = position
@@ -137,7 +138,8 @@ object ProjectSound {
         override fun close() = track.release()
     }
 
-    private class LaneReader(clips: List<ProjectAudioClip>, val open: (String) -> ClipAudio.PcmSource?, startFrame: Long = 0) {
+    private class LaneReader(clips: List<ProjectAudioClip>, val open: (String) -> ClipAudio.PcmSource?, startFrame: Long = 0,
+                             private val clipLevels: (() -> Map<String, Double>)? = null) {
         private val lane = AudioLane(clips)
         private val feeds = mutableMapOf<Int, Feed>()
         private val gains = FloatArray(lane.clips.size)
@@ -147,8 +149,20 @@ object ProjectSound {
         private var frame = startFrame
         private var active = IntArray(0)
         private var nextBoundary = 0L
+        private var previousLevels: Map<String, Double>? = null
+        private var liveLevels: FloatArray? = null
 
         fun take(count: Int, out: FloatArray) {
+            val levels = clipLevels?.invoke()
+            if (levels !== previousLevels) {
+                previousLevels = levels
+                liveLevels = levels?.let { current ->
+                    FloatArray(lane.clips.size) { i ->
+                        val clip = lane.clips[i]
+                        (current[clip.id] ?: clip.volume).toFloat()
+                    }
+                }
+            }
             out.fill(0f, 0, count * CHANNELS)
             var done = 0
             while (done < count) {
@@ -172,7 +186,7 @@ object ProjectSound {
                     feed.take(n, samples.getOrPut(index) { FloatArray(CHUNK * CHANNELS) })
                 }
                 if (active.isNotEmpty()) for (i in 0 until n) {
-                    lane.gains((frame + i) * 1000.0 / RATE, active, gains)
+                    lane.gains((frame + i) * 1000.0 / RATE, active, gains, liveLevels)
                     for (index in active) {
                         val input = samples.getValue(index)
                         for (channel in 0 until CHANNELS) {

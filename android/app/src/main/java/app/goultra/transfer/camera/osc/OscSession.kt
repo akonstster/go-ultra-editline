@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import app.goultra.transfer.BuildConfig
+import app.goultra.transfer.R
 import app.goultra.transfer.camera.CameraLink
 import app.goultra.transfer.camera.CameraNetworks
 import kotlinx.coroutines.Dispatchers
@@ -16,7 +17,7 @@ import kotlinx.coroutines.withContext
  * read-only: listing, downloading and profile collection — no settings are ever written in the alpha.
  */
 class OscSession(
-    context: Context,
+    private val context: Context,
     private val log: (String) -> Unit,
     /** Translation of the journal lines — they are shown on the screen, so they follow the interface language. */
     private val t: (String, String) -> String,
@@ -136,7 +137,7 @@ class OscSession(
      */
     suspend fun profile(journal: List<String>): String = withContext(Dispatchers.IO) {
         val sb = StringBuilder()
-        sb.append("insta360 transfer ").append(BuildConfig.VERSION_NAME).append(" — camera profile (alpha)\n")
+        sb.append(context.getString(R.string.app_name)).append(' ').append(BuildConfig.VERSION_NAME).append(" — camera profile (alpha)\n")
         sb.append("phone: ").append(android.os.Build.MANUFACTURER).append(' ')
             .append(android.os.Build.MODEL).append(", Android SDK ").append(android.os.Build.VERSION.SDK_INT)
             .append('\n')
