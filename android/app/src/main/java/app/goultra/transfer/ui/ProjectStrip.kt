@@ -37,6 +37,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -151,7 +152,7 @@ internal fun ProjectStrip(
     onPlay: (Int) -> Unit,
     onCarrying: (Boolean) -> Unit,
     onEditMulticam: (String) -> Unit,
-    onEdit: (CameraFile, ProjectClip) -> Unit,
+    onEdit: (ProjectClip) -> Unit,
     onAddFiles: () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -168,7 +169,7 @@ internal fun ProjectStrip(
 
     var stripW by remember { mutableIntStateOf(0) }
     // The strip's own scroll, px: the strip is drawn by hand, so every card's place is one sum (see [StripGeometry]).
-    var scroll by remember(p.id) { mutableFloatStateOf(0f) }
+    var scroll by rememberSaveable(p.id) { mutableFloatStateOf(0f) }
     // 0 = the strip as it is, 1 = a card carried (the others small); and how far the carried card is lifted.
     val zoom = remember(p.id) { Animatable(0f) }
     val lift = remember(p.id) { Animatable(0f) }
@@ -430,7 +431,7 @@ internal fun ProjectStrip(
                         onEdit = {
                             val group = p.groupForCard(clip.file)
                             if (group != null) onEditMulticam(group.id)
-                            else vm.projectFile(clip.file)?.let { onEdit(it, clip) }
+                            else onEdit(clip)
                         },
                     )
                 }
@@ -523,7 +524,11 @@ private fun ClipCard(
             // The pencil on the left, the cross on the right: opposite corners, so neither is hit by accident — and each
             // of them is a good third of a card, since a card of the strip is small and a finger is not (asked for on
             // the phone, 07.11: at 20 dp the pencil and the cross could not be hit at all).
-            IconButton(onEdit, Modifier.align(Alignment.TopStart).padding(2.dp).size(28.dp)) {
+            IconButton({
+                if (p.usesLocalPieceEdits && clip.role == ProjectClip.Role.STILL &&
+                    app.goultra.transfer.camera.ProjectSolid.colour(clip.file) == null) askingLength = true
+                else onEdit()
+            }, Modifier.align(Alignment.TopStart).padding(2.dp).size(28.dp)) {
                 Box(Modifier.size(24.dp).background(Color(0x66000000), CircleShape), contentAlignment = Alignment.Center) {
                     Icon(Icons.Filled.Edit, tr("Править куски", "Edit pieces"), tint = Color.White, modifier = Modifier.size(14.dp))
                 }

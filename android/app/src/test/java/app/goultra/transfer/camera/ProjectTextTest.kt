@@ -5,6 +5,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProjectTextTest {
+    @Test
+    fun `a small caption size survives saving its style`() {
+        val style = CaptionStyle(scale = 0.6f)
+        assertEquals(style, CaptionStyle.from(style.toJson()))
+    }
+
     private fun cue(id: String, from: Long, until: Long) =
         PositionedText(ProjectTextCue(id, id, from, until), from, until)
 

@@ -2,6 +2,7 @@ package app.goultra.transfer.ui
 
 import app.goultra.transfer.camera.ProjectClip
 import app.goultra.transfer.camera.ProjectAudioClip
+import app.goultra.transfer.camera.ProjectVideoOverlay
 import kotlin.math.abs
 import kotlin.math.roundToLong
 
@@ -86,6 +87,10 @@ internal enum class AudioEdit { MOVE, START, END }
 internal fun endTrimScrollLimit(geometry: TimelineGeometry, clip: ProjectAudioClip): Float =
     (2 * geometry.edgePx + maxOf(geometry.totalMs, clip.projectAt(clip.source.lengthMs)) * geometry.pxPerMs -
         geometry.widthPx).coerceAtLeast(0f)
+
+internal fun overlayTrimScrollLimit(geometry: TimelineGeometry, clip: ProjectVideoOverlay): Float =
+    (geometry.rawX(maxOf(geometry.totalMs, clip.startMs + clip.sourceLengthMs - clip.source.fromMs), 0f) +
+        geometry.edgePx - geometry.widthPx).coerceAtLeast(0f)
 
 internal fun editAudio(clip: ProjectAudioClip, edit: AudioEdit, deltaMs: Long, anchoredStart: Boolean = false): ProjectAudioClip {
     if (deltaMs == 0L || clip.durationMs <= 0L) return clip

@@ -16,9 +16,10 @@ import app.goultra.transfer.camera.ClipFraming
 import app.goultra.transfer.camera.CubeLut
 import app.goultra.transfer.camera.FrameFit
 import app.goultra.transfer.camera.FramePlacement
+import app.goultra.transfer.camera.VideoZone
 import app.goultra.transfer.camera.FilmMath
 import app.goultra.transfer.camera.Look
-import app.goultra.transfer.camera.framePlacement
+import app.goultra.transfer.camera.placement
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.update
 
@@ -40,6 +41,9 @@ internal class ProjectCanvasEffect(
     private val stretch: Boolean,
     private val framing: ClipFraming,
     private val defaultFit: FrameFit,
+    private val zone: VideoZone = VideoZone(0f, 0f, 1f, 1f),
+    private val backgroundOnly: Boolean = false,
+    private val cover: Boolean = false,
 ) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
         object : BaseGlShaderProgram(useHdr, 1) {
@@ -48,12 +52,19 @@ internal class ProjectCanvasEffect(
                 setFloatsUniform("uBackground", floatArrayOf(
                     ((colour ushr 16) and 255) / 255f, ((colour ushr 8) and 255) / 255f, (colour and 255) / 255f,
                 ))
+                setFloatsUniform("uZone", floatArrayOf(zone.left, zone.top, zone.right, zone.bottom))
+                setIntUniform("uBackgroundOnly", if (backgroundOnly) 1 else 0)
+                for (i in 0..1) {
+                    val plane = zone.planes.getOrNull(i)
+                    setFloatsUniform("uPlane$i", floatArrayOf(plane?.x ?: 0f, plane?.y ?: 0f, plane?.limit ?: 1f))
+                }
             }
 
             override fun configure(inputWidth: Int, inputHeight: Int): Size {
-                val placement = if (stretch) FramePlacement(1f, 1f, 0f, 0f) else framePlacement(
-                    inputWidth.toFloat() / inputHeight, width.toFloat() / height,
-                    framing.fit ?: defaultFit, framing.x, framing.y)
+                val placement = if (stretch) FramePlacement(1f, 1f, 0f, 0f) else framing.placement(
+                    inputWidth.toFloat() / inputHeight,
+                    width * (zone.right - zone.left) / (height * (zone.bottom - zone.top)),
+                    defaultFit, cover)
                 program.setFloatsUniform("uFit", floatArrayOf(placement.width, placement.height))
                 program.setFloatsUniform("uOffset", floatArrayOf(placement.x, -placement.y))
                 return Size(width, height)
@@ -78,9 +89,20 @@ uniform sampler2D uTexSampler;
 uniform vec2 uFit;
 uniform vec2 uOffset;
 uniform vec3 uBackground;
+uniform vec4 uZone;
+uniform vec3 uPlane0;
+uniform vec3 uPlane1;
+uniform int uBackgroundOnly;
 varying vec2 vTexSamplingCoord;
 void main() {
-  vec2 source = (vTexSamplingCoord - 0.5 - uOffset) / uFit + 0.5;
+  vec2 canvas = vec2(vTexSamplingCoord.x, 1.0 - vTexSamplingCoord.y);
+  vec2 zone = (canvas - uZone.xy) / (uZone.zw - uZone.xy);
+  vec2 source = (vec2(zone.x, 1.0 - zone.y) - 0.5 - uOffset) / uFit + 0.5;
+  if (uBackgroundOnly == 1 || any(lessThan(zone, vec2(0.0))) || any(greaterThan(zone, vec2(1.0))) ||
+      dot(canvas, uPlane0.xy) > uPlane0.z || dot(canvas, uPlane1.xy) > uPlane1.z) {
+    gl_FragColor = vec4(uBackground, 1.0);
+    return;
+  }
   if (any(lessThan(source, vec2(0.0))) || any(greaterThan(source, vec2(1.0)))) {
     gl_FragColor = vec4(uBackground, 1.0);
   } else {

@@ -49,7 +49,7 @@ android {
         applicationId = "app.goultra.transfer"
         minSdk = 29 // WifiNetworkSpecifier, MediaStore without storage permission
         targetSdk = 35
-        versionCode = 92
+        versionCode = 97
         versionName = "1.0.0"
     }
 

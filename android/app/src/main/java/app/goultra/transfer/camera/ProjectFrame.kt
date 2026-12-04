@@ -13,11 +13,14 @@ enum class RenderQuality(val bitsPerPixel: Float?) {
     SOURCE(null), COMPACT(3f), STANDARD(6f), HIGH(12f),
 }
 
-data class ClipFraming(val fit: FrameFit? = null, val x: Float = 0f, val y: Float = 0f) {
+data class ClipFraming(val fit: FrameFit? = null, val x: Float = 0f, val y: Float = 0f,
+                       val zoom: Float = 1f, val manual: Boolean = false) {
     internal fun toJson(): JSONObject = JSONObject().apply {
         fit?.let { put("fit", it.name) }
         put("x", x.toDouble())
         put("y", y.toDouble())
+        if (manual) put("manual", true)
+        if (zoom != 1f) put("zoom", zoom.toDouble())
     }
 
     internal companion object {
@@ -25,6 +28,8 @@ data class ClipFraming(val fit: FrameFit? = null, val x: Float = 0f, val y: Floa
             FrameFit.entries.firstOrNull { it.name == json?.optString("fit") },
             json?.optDouble("x", 0.0)?.takeIf { it.isFinite() }?.toFloat()?.coerceIn(-1f, 1f) ?: 0f,
             json?.optDouble("y", 0.0)?.takeIf { it.isFinite() }?.toFloat()?.coerceIn(-1f, 1f) ?: 0f,
+            json?.optDouble("zoom", 1.0)?.takeIf { it.isFinite() }?.toFloat()?.coerceIn(0.25f, 8f) ?: 1f,
+            json?.optBoolean("manual") ?: false,
         )
     }
 }
@@ -102,3 +107,44 @@ internal fun framePlacement(sourceAspect: Float, canvasAspect: Float, fit: Frame
     val height = 1f / ratio
     return FramePlacement(1f, height, 0f, y * (height - 1f) / 2f)
 }
+
+internal fun ClipFraming.placement(sourceAspect: Float, canvasAspect: Float, defaultFit: FrameFit,
+                                   cover: Boolean = false): FramePlacement {
+    val fit = if (cover) FrameFit.FILL else fit ?: defaultFit
+    if (!manual) return framePlacement(sourceAspect, canvasAspect, fit, x, y)
+    val preset = framePlacement(sourceAspect, canvasAspect, fit, 0f, 0f)
+    val scale = if (cover) zoom.coerceAtLeast(1f) else zoom
+    val scaled = preset.copy(width = preset.width * scale, height = preset.height * scale)
+    val positioned = scaled.copy(x = x * maxOf(0.5f, scaled.roomX), y = y * maxOf(0.5f, scaled.roomY))
+    return if (cover) positioned.withinEdges() else positioned
+}
+
+private fun FramePlacement.withinEdges() = copy(x = x.coerceIn(-roomX, roomX), y = y.coerceIn(-roomY, roomY))
+
+internal fun ClipFraming.transform(sourceAspect: Float, canvasAspect: Float, focusX: Float, focusY: Float,
+                                   dx: Float, dy: Float, scale: Float, cover: Boolean = false): ClipFraming {
+    val before = placement(sourceAspect, canvasAspect, FrameFit.FILL, cover)
+    val minimumZoom = if (cover) 1f else 0.25f
+    val next = copy(manual = true, zoom = (zoom.coerceAtLeast(minimumZoom) * scale).coerceIn(minimumZoom, 8f))
+    val after = next.placement(sourceAspect, canvasAspect, FrameFit.FILL, cover)
+    val x = focusX + dx + (before.x - focusX) * (after.width / before.width)
+    val y = focusY + dy + (before.y - focusY) * (after.height / before.height)
+    val moved = after.copy(x = x, y = y)
+    return next.withPosition(if (cover) moved.withinEdges() else moved)
+}
+
+internal fun ClipFraming.snapToEdges(sourceAspect: Float, canvasAspect: Float, toleranceX: Float,
+                                     toleranceY: Float): ClipFraming {
+    val position = placement(sourceAspect, canvasAspect, FrameFit.FILL, cover = true)
+    fun snap(centre: Float, room: Float, tolerance: Float): Float = when {
+        kotlin.math.abs(centre) < 0.00001f -> centre
+        room - kotlin.math.abs(centre) <= tolerance -> if (centre < 0f) -room else room
+        else -> centre
+    }
+    return copy(manual = true, zoom = zoom.coerceAtLeast(1f)).withPosition(position.copy(
+        x = snap(position.x, position.roomX, toleranceX), y = snap(position.y, position.roomY, toleranceY)))
+}
+
+private fun ClipFraming.withPosition(position: FramePlacement): ClipFraming = copy(
+    x = (position.x / maxOf(0.5f, position.roomX)).coerceIn(-1f, 1f),
+    y = (position.y / maxOf(0.5f, position.roomY)).coerceIn(-1f, 1f))

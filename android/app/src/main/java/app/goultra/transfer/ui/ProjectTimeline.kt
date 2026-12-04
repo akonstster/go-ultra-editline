@@ -16,8 +16,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
@@ -59,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import app.goultra.transfer.camera.Project
 import app.goultra.transfer.camera.ProjectClip
 import app.goultra.transfer.camera.ProjectAudioClip
+import app.goultra.transfer.camera.ProjectVideoOverlay
 import app.goultra.transfer.camera.AudioLane
 import app.goultra.transfer.camera.AudioOverlap
 import app.goultra.transfer.camera.audioClipsOverlap
@@ -199,15 +202,27 @@ internal fun ProjectTimeline(
     onCaptionTools: () -> Unit,
     onCaptionTap: (PositionedText?, Long) -> Unit,
     onMoveCaption: (PositionedText, Long, Long) -> Unit,
+    selectedOverlay: String? = null,
+    onOverlaySelected: (ProjectVideoOverlay, Long) -> Unit = { _, _ -> },
+    onOverlayEdited: (ProjectVideoOverlay) -> Unit = {},
+    onSplitSourceEdited: (TimelineSplitSource, Long) -> Unit = { _, _ -> },
 ) {
     val density = LocalDensity.current
     val context = LocalContext.current
-    var verticalZoom by remember(p.id) { mutableFloatStateOf(1f) }
+    var verticalZoom by rememberSaveable(p.id) { mutableFloatStateOf(1f) }
     var zoomScrollTarget by remember(p.id) { mutableStateOf<Float?>(null) }
     val edge = with(density) { TIMELINE_EDGE.toPx() }
     val joint = with(density) { TIMELINE_JOINT.toPx() }
     val videoHeight = if (p.clips.isEmpty()) 0.dp else TIMELINE_VIDEO_H * verticalZoom
     val videoH = with(density) { videoHeight.toPx() }
+    val overlayRows = remember(p.videoOverlays) { videoOverlayRows(p.videoOverlays) }
+    val splitSources = remember(p.clips, p.multicamGroups, showAngles) {
+        if (showAngles) emptyList() else timelineSplitSources(p)
+    }
+    val overlayRowHeight = 38.dp * verticalZoom
+    val overlayHeight = overlayRowHeight * overlayRows.size
+    val splitHeight = overlayRowHeight * splitSources.size
+    val audioTop = with(density) { (videoHeight + overlayHeight + splitHeight).toPx() }
     val audioRowHeight = with(density) { (TIMELINE_MUSIC_H * verticalZoom).toPx() }
     val trimWidth = with(density) { 28.dp.toPx() }
     val snapWidth = with(density) { 6.dp.toPx() }
@@ -219,7 +234,7 @@ internal fun ProjectTimeline(
 
     val starts = remember(p.clips) { startsOf(p.clips) }
     val videoEnd = remember(p.clips) { p.clips.sumOf { it.durationMs } }
-    val totalMs = maxOf(videoEnd, p.audioEndMs)
+    val totalMs = maxOf(videoEnd, p.audioEndMs, p.overlayEndMs)
     val activeAudioId = vm.selectedAudioId?.takeIf { id -> p.audioClips.any { it.id == id } }
     val lane = remember(p.audioClips) { AudioLane(p.audioClips) }
     val audio = remember(lane) { audioRows(p.audioClips, lane) }
@@ -238,8 +253,8 @@ internal fun ProjectTimeline(
     var width by remember(p.id) { mutableFloatStateOf(0f) }
     // The zoom as a multiple of "the whole project on the width": 1 is the default, and it follows the width and the
     // project's own length without extra bookkeeping.
-    var zoomMul by remember(p.id) { mutableFloatStateOf(1f) }
-    var scroll by remember(p.id) { mutableFloatStateOf(0f) }
+    var zoomMul by rememberSaveable(p.id) { mutableFloatStateOf(1f) }
+    var scroll by rememberSaveable(p.id) { mutableFloatStateOf(0f) }
     var touchedAt by remember(p.id) { mutableLongStateOf(0L) }
     var zoomClock by remember(p.id) { mutableStateOf<Long?>(null) }
     var pendingAudio by remember(p.id) { mutableStateOf<ProjectAudioClip?>(null) }
@@ -256,6 +271,7 @@ internal fun ProjectTimeline(
     var draggedDrop by remember(p.id) { mutableStateOf<DropSelection?>(null) }
     var draggingAngle by remember(p.id) { mutableStateOf(false) }
     var groupDrag by remember(p.id) { mutableStateOf<Float?>(null) }
+    var trimmingOverlay by remember(p.id) { mutableStateOf(false) }
     var draggedGroupId by remember(p.id) { mutableStateOf<String?>(null) }
 
     // The gesture and draw lambdas outlive a composition: they read what stands now, never a list captured once.
@@ -264,7 +280,7 @@ internal fun ProjectTimeline(
     val audioNow by rememberUpdatedState(audio)
     val rowCountNow by rememberUpdatedState(audioRowCount)
     val rowHeightNow by rememberUpdatedState(audioRowHeight)
-    val videoHeightNow by rememberUpdatedState(videoH)
+    val audioTopNow by rememberUpdatedState(audioTop)
     val periodsNow by rememberUpdatedState(periods)
     val selectedNow by rememberUpdatedState(activeAudioId)
     val seekNow by rememberUpdatedState(onSeek)
@@ -295,7 +311,7 @@ internal fun ProjectTimeline(
         return true
     }
     val scrollState = rememberScrollableState { delta ->
-        if (zoomClock != null || pendingAudio != null || draggedDrop != null || groupDrag != null) return@rememberScrollableState 0f
+        if (zoomClock != null || pendingAudio != null || draggedDrop != null || groupDrag != null || trimmingOverlay) return@rememberScrollableState 0f
         // As the card strip has it: the page moves against the finger, and what is reported back is what was used.
         val old = scroll
         scroll = (scroll - delta).coerceIn(0f, geomNow().maxScroll)
@@ -303,7 +319,9 @@ internal fun ProjectTimeline(
         old - scroll
     }
     // A zoom, a shorter project or another screen width may leave the lane scrolled past its end.
-    LaunchedEffect(zoomMul, width, totalMs) { scroll = scroll.coerceIn(0f, geomNow().maxScroll) }
+    LaunchedEffect(zoomMul, width, totalMs, trimmingOverlay) {
+        if (!trimmingOverlay) scroll = scroll.coerceIn(0f, geomNow().maxScroll)
+    }
     LaunchedEffect(pendingRow != null, verticalScroll) {
         if (pendingRow == null) return@LaunchedEffect
         var last = 0L
@@ -321,7 +339,7 @@ internal fun ProjectTimeline(
             }.coerceIn(-1f, 1f)
             if (pressure != 0f) {
                 verticalScroll.dispatchRawDelta(pressure * trimSpeed * seconds)
-                pendingRow = rowAt(rowDragY + verticalScroll.value - videoHeightNow)
+                pendingRow = rowAt(rowDragY + verticalScroll.value - audioTopNow)
             }
         }
     }
@@ -365,7 +383,7 @@ internal fun ProjectTimeline(
         }
     }
     LaunchedEffect(clockMs, playing) {
-        if (!playing && width > 0f && zoomClock == null && pendingAudio == null && draggedDrop == null) {
+        if (!playing && width > 0f && zoomClock == null && pendingAudio == null && draggedDrop == null && !trimmingOverlay) {
             val geometry = geomNow()
             if (geometry.x(clockMs, scroll) !in 0f..width) {
                 scroll = geometry.scrollToKeep(clockMs, width * TIMELINE_FOLLOW_SHARE)
@@ -466,7 +484,7 @@ internal fun ProjectTimeline(
 
     Column(Modifier.then(pinch)) {
     Box(
-        Modifier.fillMaxWidth().height(videoHeight + musicHeight)
+        Modifier.fillMaxWidth().height(videoHeight + overlayHeight + splitHeight + musicHeight)
             .clipToBounds()
             .onSizeChanged { width = it.width.toFloat() }
             .scrollable(scrollState, Orientation.Horizontal),
@@ -495,12 +513,25 @@ internal fun ProjectTimeline(
             shotHighlight = shotHighlight,
             selectedVideo = captionVideoIndex,
             videoH = videoH,
+            musicTop = audioTop,
             rowHeight = audioRowHeight,
             musicH = audioRowHeight * displayedRowCount,
             joint = joint,
             geometry = ::geomNow,
             scroll = ::visibleScroll,
         )
+        VideoOverlayLane(vm, overlayRows, Modifier.offset(y = videoHeight), overlayRowHeight, selectedOverlay,
+            ::geomNow, ::visibleScroll, { zoomClock ?: drawMusicMs ?: clockMs },
+            onOverlaySelected, onOverlayEdited, vm::saveVideoOverlay,
+            onTrimActive = { trimmingOverlay = it; touchedAt = System.currentTimeMillis() },
+            onTrimPan = { delta, overlay ->
+                if (trimmingOverlay && zoomClock == null) {
+                    scroll = (scroll + delta).coerceIn(0f, overlayTrimScrollLimit(geomNow(), overlay))
+                    touchedAt = System.currentTimeMillis()
+                }
+            })
+        SplitVideoLane(vm, splitSources, Modifier.offset(y = videoHeight + overlayHeight), overlayRowHeight,
+            ::geomNow, ::visibleScroll, { zoomClock ?: drawMusicMs ?: clockMs }, onSplitSourceEdited)
         // Tap either lane to move the playhead. In the audio lane a tap also selects the clip under the finger.
         if (p.clips.isNotEmpty()) Box(
             Modifier.fillMaxWidth().height(videoHeight).align(Alignment.TopCenter)
@@ -549,7 +580,7 @@ internal fun ProjectTimeline(
             val haptic = LocalHapticFeedback.current
             Box(
                 Modifier.fillMaxWidth().height(musicHeight).align(Alignment.BottomCenter)
-                    .pointerInput(p.id, audioRowHeight, videoH) {
+                    .pointerInput(p.id, audioRowHeight, audioTop) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             val geometry = geomNow()
@@ -715,7 +746,7 @@ internal fun ProjectTimeline(
                                         moved = true
                                     }
                                     if (edit == AudioEdit.MOVE) {
-                                        rowDragY = videoH + change.position.y - verticalScroll.value
+                                        rowDragY = audioTop + change.position.y - verticalScroll.value
                                         pendingRow = rowAt(change.position.y)
                                     }
                                     val slop = if (multicamHead && dx < 0f) {
@@ -843,6 +874,7 @@ private fun Lane(
     shotHighlight: MulticamHighlight?,
     selectedVideo: Int?,
     videoH: Float,
+    musicTop: Float,
     rowHeight: Float,
     musicH: Float,
     joint: Float,
@@ -873,7 +905,6 @@ private fun Lane(
     Canvas(Modifier.fillMaxSize()) {
         val g = geometry()
         val at = scroll()
-        val musicTop = videoH
         drawRect(background, Offset(0f, 0f), Size(size.width, videoH))
         if (audio.isNotEmpty()) drawRect(background, Offset(0f, musicTop), Size(size.width, musicH))
         val playing = g.pieceAt(clockMs)
@@ -1104,7 +1135,7 @@ private fun Lane(
 private fun frameKey(c: ProjectClip): String = "${c.file}@${c.fromMs}:${c.role}"
 
 /** [image] across the rectangle at [left], cropped to fill it: the middle of the picture is what stays. */
-private fun DrawScope.frame(image: ImageBitmap, left: Float, top: Float, width: Float, height: Float) {
+internal fun DrawScope.frame(image: ImageBitmap, left: Float, top: Float, width: Float, height: Float) {
     if (width <= 0f || height <= 0f || image.width <= 0 || image.height <= 0) return
     val dstW = width.roundToInt().coerceAtLeast(1)
     val dstH = height.roundToInt().coerceAtLeast(1)

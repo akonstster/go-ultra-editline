@@ -74,7 +74,7 @@ internal fun ProjectFrameDialog(frame: ProjectFrame, colour: Int, save: (Project
                 }) { settings = settings.copy(lines = it) }
                 FrameOption(tr("Качество вывода", "Output quality"), settings.quality, RenderQuality.entries, {
                     when (it) {
-                        RenderQuality.SOURCE -> tr("Как снято", "As shot")
+                        RenderQuality.SOURCE -> tr("По исходнику", "Based on source")
                         RenderQuality.COMPACT -> tr("Низкое", "Low")
                         RenderQuality.STANDARD -> tr("Стандартное", "Standard")
                         RenderQuality.HIGH -> tr("Высокое", "High")

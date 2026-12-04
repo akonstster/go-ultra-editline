@@ -68,9 +68,10 @@ object ProjectSound {
     /** PCM keeps the playback clock and sample positions on the same time axis as the source analysis. */
     internal fun renderLane(
         clips: List<ProjectAudioClip>, lengthMs: Long, open: (String) -> ClipAudio.PcmSource?,
-        file: File, cancelled: () -> Boolean,
+        file: File, overlays: List<ProjectAudioClip> = emptyList(),
+        musicGain: Float = 1f, videoGain: Float = 1f, cancelled: () -> Boolean,
     ) {
-        Wave(clips, lengthMs, open).use { wave ->
+        Wave(clips, lengthMs, open, overlays = overlays, masterLevels = { musicGain to videoGain }).use { wave ->
             file.outputStream().buffered().use { stream ->
                 val buffer = ByteArray(CHUNK * FRAME_BYTES)
                 while (true) {
@@ -91,6 +92,8 @@ object ProjectSound {
         position: Long = 0,
         private val mixPreview: ((ByteBuffer, Long) -> Unit)? = null,
         clipLevels: (() -> Map<String, Double>)? = null,
+        overlays: List<ProjectAudioClip> = emptyList(),
+        private val masterLevels: () -> Pair<Float, Float> = { 1f to 1f },
     ) : java.io.Closeable {
         private val dataBytes = lengthMs * (RATE / 1000L) * FRAME_BYTES
         val length = WAVE_HEADER_BYTES + dataBytes
@@ -103,7 +106,11 @@ object ProjectSound {
         }.array()
         private val dataStart = (position - WAVE_HEADER_BYTES).coerceAtLeast(0L)
         private val track = LaneReader(clips, open, dataStart / FRAME_BYTES, clipLevels)
+        private val video = overlays.takeIf { it.isNotEmpty() }?.let {
+            LaneReader(it, open, dataStart / FRAME_BYTES, clipLevels, independent = true)
+        }
         private val samples = FloatArray(CHUNK * CHANNELS)
+        private val videoSamples = video?.let { FloatArray(CHUNK * CHANNELS) }
         private val pcm = ByteBuffer.allocate(CHUNK * FRAME_BYTES).order(ByteOrder.LITTLE_ENDIAN).apply { limit(0) }
         private var at = position
 
@@ -122,8 +129,13 @@ object ProjectSound {
                 val skip = ((at - WAVE_HEADER_BYTES) % FRAME_BYTES).toInt()
                 val frames = minOf(CHUNK.toLong(), (length - at + skip) / FRAME_BYTES).toInt()
                 track.take(frames, samples)
+                if (videoSamples != null) video?.take(frames, videoSamples)
+                val (musicGain, videoGain) = masterLevels()
                 pcm.clear()
-                for (i in 0 until frames * CHANNELS) pcm.putShort((samples[i] * 32767f).roundToInt().toShort())
+                for (i in 0 until frames * CHANNELS) {
+                    val mix = samples[i] * musicGain + (videoSamples?.get(i) ?: 0f) * videoGain
+                    pcm.putShort((mix.coerceIn(-1f, 1f) * 32767f).roundToInt().toShort())
+                }
                 pcm.flip()
                 val firstFrame = (at - WAVE_HEADER_BYTES) / FRAME_BYTES
                 mixPreview?.invoke(pcm, firstFrame)
@@ -135,13 +147,17 @@ object ProjectSound {
             return n
         }
 
-        override fun close() = track.release()
+        override fun close() {
+            try { track.release() } finally { video?.release() }
+        }
     }
 
     private class LaneReader(clips: List<ProjectAudioClip>, val open: (String) -> ClipAudio.PcmSource?, startFrame: Long = 0,
-                             private val clipLevels: (() -> Map<String, Double>)? = null) {
+                             private val clipLevels: (() -> Map<String, Double>)? = null,
+                             private val independent: Boolean = false) {
         private val lane = AudioLane(clips)
         private val feeds = mutableMapOf<Int, Feed>()
+        private val silent = mutableSetOf<Int>()
         private val gains = FloatArray(lane.clips.size)
         private val starts = lane.clips.map { it.startMs * RATE / 1000 }
         private val ends = lane.clips.map { it.endMs * RATE / 1000 }
@@ -178,19 +194,35 @@ object ProjectSound {
                 val n = minOf((count - done).toLong(), nextBoundary - frame).toInt()
                 for (index in active) {
                     val clip = lane.clips[index]
-                    val feed = feeds.getOrPut(index) {
-                        val reader = checkNotNull(open(clip.source.uri)) { clip.source.name }
+                    if (index in silent) continue
+                    if (independent && (liveLevels?.get(index) ?: clip.volume.toFloat()) <= 0f) {
+                        feeds.remove(index)?.release()
+                        samples.remove(index)
+                        continue
+                    }
+                    var feed = feeds[index]
+                    if (feed == null) {
+                        val reader = open(clip.source.uri)
+                        if (independent && reader == null) {
+                            silent += index
+                            continue
+                        }
                         val from = clip.fromMs + (frame - starts[index]) * 1000.0 / RATE
-                        Feed(reader, from, skipPriming = true)
+                        feed = Feed(checkNotNull(reader) { clip.source.name }, from, skipPriming = true).also { feeds[index] = it }
                     }
                     feed.take(n, samples.getOrPut(index) { FloatArray(CHUNK * CHANNELS) })
                 }
                 if (active.isNotEmpty()) for (i in 0 until n) {
-                    lane.gains((frame + i) * 1000.0 / RATE, active, gains, liveLevels)
+                    if (!independent) lane.gains((frame + i) * 1000.0 / RATE, active, gains, liveLevels)
                     for (index in active) {
-                        val input = samples.getValue(index)
+                        val input = samples[index] ?: continue
+                        val gain = if (independent) {
+                            val fade = minOf(frame + i - starts[index], ends[index] - frame - i).coerceIn(0L, RATE / 200L)
+                            (liveLevels?.get(index) ?: lane.clips[index].volume.toFloat()) * (fade * 200f / RATE)
+                        } else gains[index]
+                        if (gain <= 0f) continue
                         for (channel in 0 until CHANNELS) {
-                            out[(done + i) * CHANNELS + channel] += input[i * CHANNELS + channel] * gains[index]
+                            out[(done + i) * CHANNELS + channel] += input[i * CHANNELS + channel] * gain
                         }
                     }
                 }

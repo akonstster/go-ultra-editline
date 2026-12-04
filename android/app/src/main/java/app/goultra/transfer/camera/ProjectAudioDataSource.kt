@@ -1,6 +1,5 @@
 package app.goultra.transfer.camera
 
-import android.content.Context
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -13,10 +12,12 @@ import java.nio.ByteBuffer
 /** ExoPlayer requests a range of the mix. Decoding and mixing run on its loader thread. */
 @OptIn(UnstableApi::class)
 internal class ProjectAudioDataSource(
-    private val context: Context,
     private val clips: List<ProjectAudioClip>,
     private val lengthMs: Long,
     private val mixPreview: ((ByteBuffer, Long) -> Unit)?,
+    private val overlays: List<ProjectAudioClip>,
+    private val openSource: (String) -> ClipAudio.PcmSource?,
+    private val masterLevels: () -> Pair<Float, Float>,
     private val clipLevels: () -> Map<String, Double>,
 ) : BaseDataSource(false) {
     private var wave: ProjectSound.Wave? = null
@@ -26,7 +27,7 @@ internal class ProjectAudioDataSource(
     override fun open(dataSpec: DataSpec): Long {
         transferInitializing(dataSpec)
         val input = try {
-            ProjectSound.Wave(clips, lengthMs, ProjectPcmCache.of(context)::open, dataSpec.position, mixPreview, clipLevels)
+            ProjectSound.Wave(clips, lengthMs, openSource, dataSpec.position, mixPreview, clipLevels, overlays, masterLevels)
         } catch (error: IllegalArgumentException) {
             throw IOException("Invalid project audio range", error)
         }

@@ -16,10 +16,10 @@ internal class ProjectPcmCache(
     private val entries = LinkedHashMap<String, Entry>(8, 0.75f, true)
 
     @Synchronized
-    fun open(source: String): ClipAudio.PcmSource? {
+    fun open(source: String, decodeSource: (String) -> ClipAudio.PcmSource? = decode): ClipAudio.PcmSource? {
         val entry = entries[source] ?: run {
             trim(maxEntries = 7)
-            val decoder = decode(source) ?: return null
+            val decoder = decodeSource(source) ?: return null
             try {
                 directory.mkdirs()
                 val path = File.createTempFile("source-", ".pcm", directory)

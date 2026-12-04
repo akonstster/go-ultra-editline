@@ -716,7 +716,7 @@ internal fun MulticamControls(
             Text(tr("Готово", "Done"))
         }
         if (expanded) {
-            if (audition != null) TextButton(onResult) { Text(tr("Монтаж", "Montage")) }
+            if (audition != null) TextButton(onResult) { Text(tr("К результату", "Back to result")) }
             TextButton(onClick = {
                 val (angle, until) = cut ?: return@TextButton
                 vm.editMulticam { it.replaceShot(at, until, angle) }

@@ -52,6 +52,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
@@ -183,13 +184,16 @@ fun FileViewer(
     ) {
         // Swipe up / down: the next / previous file of the gallery as it is listed (filter included). The list is
         // taken when the viewer opens; each page shows the phone's copy of a file when there is one.
-        val list = remember { vm.visibleFiles.takeIf { l -> l.any { it.name == file.name } } ?: listOf(file) }
+        val list = remember {
+            if (vm.projectPieceRanges(file) != null) listOf(file)
+            else vm.visibleFiles.takeIf { l -> l.any { it.name == file.name } } ?: listOf(file)
+        }
         val pager = rememberPagerState(initialPage = list.indexOfFirst { it.name == file.name }.coerceAtLeast(0)) { list.size }
         var locked by remember { mutableStateOf(initialEditAt != null) }
         Box(Modifier.fillMaxSize()) {
             VerticalPager(
                 pager,
-                Modifier.fillMaxSize().background(Color.Black),
+                Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface),
                 userScrollEnabled = !locked,
                 key = { list[it].name },
             ) { page ->
@@ -238,13 +242,13 @@ private fun FilePage(
         when (addedFileAvailable) {
             true -> AudioFilePage(file, active && !vm.inBackground, onClose)
             false -> MissingAddedFile(file.name, { vm.removeAdded(listOf(file)); onClose() }, onClose)
-            null -> Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = Color.White)
+            null -> Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
             }
         }
         return
     }
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
         val clip = vm.liveClipOf(file)
         val localState by key(file.name, vm.coverVersion) {
             produceState<Pair<Boolean, LiveCover.Video?>>(false to null) {
@@ -288,7 +292,9 @@ private fun FilePage(
         val limitMs = exactMs ?: file.durationSec?.let { (it + 1) * 1000L }
         val marks by produceState(emptyList<Highlight>(), file.uri, file.localUri) { if (isVideo) value = vm.highlights(file) }
         val cameraPieces = remember(marks, limitMs) { Highlights.pieces(marks, limitMs) }
-        var edited by remember(file.name) { mutableStateOf(vm.editedPieces(file)) }
+        val localRanges = remember(file.name) { vm.projectPieceRanges(file) }
+        val projectTrim = localRanges != null
+        var edited by remember(file.name) { mutableStateOf(localRanges ?: vm.editedPieces(file)) }
         val pieces = remember(edited, cameraPieces, limitMs) { Highlights.clip(edited ?: cameraPieces, limitMs) }
         /** Saves an edit (null: back to the camera's marks); returns the pieces now in effect. */
         fun edit(new: List<Highlight>?): List<Highlight> {
@@ -345,6 +351,7 @@ private fun FilePage(
             isVideo -> VideoPreview(
                 vm, file, pieces, edited != null, ::edit, active, onLock, { colouring = it }, topBar, saveButton,
                 full = full, onOverlay = { videoOverlay = it }, initialEditAt = initialEditAt,
+                onProjectTrimDone = onClose.takeIf { projectTrim },
             ) { ms ->
                 // A camera file plays its light copy (.lrv), which may end a little before the file clips are cut
                 // from: never cut the pieces shorter than the listed whole seconds.
@@ -419,24 +426,27 @@ private fun FilePage(
                 )
             }
         }
+        val palette = MaterialTheme.colorScheme
+        val headerColour = palette.onSurface
         if (!colouring && !photoColouring && !full) Row(
-            Modifier.fillMaxWidth().background(Color(0x99000000)).safeDrawingPadding()
+            Modifier.fillMaxWidth().background(palette.surface).safeDrawingPadding()
                 .padding(start = 4.dp, end = 12.dp, top = 4.dp, bottom = 4.dp)
                 .onSizeChanged { topBar = with(density) { it.height.toDp() } },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconButton(onClose) { Icon(Icons.Filled.Close, tr("Закрыть", "Close"), tint = Color.White) }
+            IconButton(onClose) { Icon(Icons.Filled.Close, tr("Закрыть", "Close"), tint = headerColour) }
             Column(Modifier.weight(1f)) {
-                Text(file.name, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(file.name, color = headerColour, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    if (file.isOnPhone || (file.isLivePhoto && photo.isOnPhone) || (localLive != null && photo.isOnPhone)) {
+                    if (projectTrim) tr("Правки только в этом монтаже", "Changes affect only this edit")
+                    else if (file.isOnPhone || (file.isLivePhoto && photo.isOnPhone) || (localLive != null && photo.isOnPhone)) {
                         tr("на телефоне", "on the phone")
                     } else if (file.kind == MediaKind.VIDEO && vm.previewUrl(file).endsWith(".lrv")) {
                         tr("с камеры · низкое качество", "from the camera · low quality")
                     } else {
                         tr("с камеры", "from the camera")
                     },
-                    color = Color(0xCCFFFFFF),
+                    color = palette.onSurfaceVariant,
                     fontSize = 12.sp,
                     // One line: a wrapped caption makes the bar taller, and it then covers the chips below it.
                     maxLines = 1,
@@ -467,7 +477,7 @@ private fun FilePage(
             saveButton?.invoke()
         }
         // ♥, «i», share: a column at the right edge, mid-height — the top bar keeps room for the name.
-        if (!colouring && !photoColouring && !full) Column(
+        if (!projectTrim && !colouring && !photoColouring && !full) Column(
             Modifier.align(Alignment.CenterEnd).padding(end = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -488,7 +498,7 @@ private fun FilePage(
             // An added file: off the list (it stays on the phone), and the viewer closes.
             if (file.isAdded) {
                 IconButton({ vm.removeAdded(listOf(file)); onClose() }, round) {
-                    Icon(Icons.Filled.PlaylistRemove, tr("Убрать из списка", "Take off the list"), tint = Color.White)
+                    Icon(Icons.Filled.PlaylistRemove, tr("Убрать из списка приложения", "Remove from app list"), tint = Color.White)
                 }
             }
         }
@@ -509,8 +519,14 @@ private fun AudioFilePage(file: CameraFile, active: Boolean, onClose: () -> Unit
         }
     }
     var failed by remember(uri) { mutableStateOf(false) }
+    var playing by remember(uri) { mutableStateOf(false) }
+    var dragged by remember(uri) { mutableStateOf<Long?>(null) }
+    var duration by remember(uri) { mutableLongStateOf(0L) }
+    var position by remember(uri) { mutableLongStateOf(0L) }
     DisposableEffect(player) {
         val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
+            override fun onPlaybackStateChanged(state: Int) { duration = player.duration.coerceAtLeast(0L) }
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 failed = true
             }
@@ -527,25 +543,38 @@ private fun AudioFilePage(file: CameraFile, active: Boolean, onClose: () -> Unit
             player.play()
         } else player.pause()
     }
-    Box(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
-        AndroidView(
-            factory = { ctx -> PlayerView(ctx).apply {
-                controllerShowTimeoutMs = 0
-                controllerHideOnTouch = false
-                setShowPreviousButton(false)
-                setShowNextButton(false)
-            } },
-            update = { it.player = player; it.showController() },
-            onRelease = { it.player = null },
-            modifier = Modifier.fillMaxSize(),
-        )
+    LaunchedEffect(player, active) {
+        while (active) {
+            position = player.currentPosition
+            kotlinx.coroutines.delay(100)
+        }
+    }
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding()) {
         Row(Modifier.align(Alignment.TopCenter).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClose) { Icon(Icons.Filled.Close, tr("Закрыть", "Close"), tint = Color.White) }
-            Icon(Icons.Filled.MusicNote, null, Modifier.padding(end = 8.dp).size(24.dp), tint = Color.White)
-            Text(file.name, Modifier.weight(1f).padding(end = 16.dp), color = Color.White,
+            IconButton(onClose) { Icon(Icons.Filled.Close, tr("Закрыть", "Close")) }
+            Icon(Icons.Filled.MusicNote, null, Modifier.padding(end = 8.dp).size(24.dp))
+            Text(file.name, Modifier.weight(1f).padding(end = 16.dp),
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        if (failed) Text(tr("Предпросмотр недоступен", "Preview unavailable"), color = Color.White,
+        Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton({
+                    if (playing) player.pause() else {
+                        if (player.playbackState == Player.STATE_ENDED) player.seekTo(0L)
+                        player.play()
+                    }
+                }, enabled = !failed) {
+                    Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        if (playing) tr("Пауза", "Pause") else tr("Воспроизвести", "Play"))
+                }
+                Slider((dragged ?: position).coerceIn(0L, duration).toFloat(),
+                    { dragged = it.toLong() }, Modifier.weight(1f),
+                    enabled = duration > 0L && !failed, valueRange = 0f..duration.coerceAtLeast(1L).toFloat(),
+                    onValueChangeFinished = { dragged?.let { player.seekTo(it); position = it }; dragged = null })
+            }
+            Text("${clock(dragged ?: position)} / ${clock(duration)}", Modifier.align(Alignment.End))
+        }
+        if (failed) Text(tr("Предпросмотр недоступен", "Preview unavailable"), color = MaterialTheme.colorScheme.error,
             modifier = Modifier.align(Alignment.Center).padding(top = 120.dp))
     }
 }
@@ -823,12 +852,15 @@ private fun VideoPreview(
     full: Boolean,
     onOverlay: (Boolean) -> Unit,
     initialEditAt: Long?,
+    onProjectTrimDone: (() -> Unit)?,
     onDuration: (Long) -> Unit,
 ) {
     val context = LocalContext.current
+    val palette = MaterialTheme.colorScheme
+    val viewerBackground = palette.surface.toArgb()
     val source = remember { if (file.isOnPhone) null else vm.previewSource() }
     if (source == null && !file.isOnPhone) {
-        Text(tr("Нет связи с камерой по Wi-Fi", "No Wi-Fi link to the camera"), color = Color.White, modifier = Modifier.padding(24.dp))
+        Text(tr("Нет связи с камерой по Wi-Fi", "No Wi-Fi link to the camera"), color = palette.onSurface, modifier = Modifier.padding(24.dp))
         return
     }
     // Colour: every video goes through the player's effects (they exist only if set up before it starts):
@@ -851,7 +883,7 @@ private fun VideoPreview(
     val ilog = iLog == true
     val table = lut
     if (iLog == null || (ilog && !lutState.first) || knownLines == null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Color.White) }
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         return
     }
     // The effects didn't show a picture on this phone (or failed): the video is shown as shot.
@@ -1233,6 +1265,8 @@ private fun VideoPreview(
                     },
                     update = { view ->
                         playerView[0] = view
+                        view.setShutterBackgroundColor(viewerBackground)
+                        view.setBackgroundColor(viewerBackground)
                         // The player is made again when the colour effects start or stop: the view must follow it.
                         if (view.player !== player) view.player = player
                         view.useController = !timelineEditorOpen && !(highlightsOpen && !colouring)
@@ -1281,14 +1315,14 @@ private fun VideoPreview(
                 onDone = { colorPanel = false },
                 modifier = Modifier.align(Alignment.TopEnd).padding(top = 8.dp, end = 8.dp),
             )
-            if (!colouring && !full) FlowRow(
+            if (onProjectTrimDone == null && !colouring && !full) FlowRow(
                 Modifier.align(Alignment.TopStart).safeDrawingPadding().padding(top = topBar + 8.dp, start = 12.dp, end = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 val chipColors = FilterChipDefaults.filterChipColors(
-                    containerColor = Color(0x99000000), labelColor = Color.White,
-                    selectedContainerColor = Color(0xCC000000), selectedLabelColor = MARK_COLOR,
+                    containerColor = palette.surfaceContainer, labelColor = palette.onSurface,
+                    selectedContainerColor = palette.secondaryContainer, selectedLabelColor = palette.onSecondaryContainer,
                 )
                 // Shown without marks too: pieces can be added by hand in the strip.
                 FilterChip(
@@ -1311,7 +1345,7 @@ private fun VideoPreview(
                         selected = !look.isPlain(ilog),
                         onClick = { colorPanel = !colorPanel },
                         label = { Text(if (ilog) "I-Log" else tr("Цвет", "Colour")) },
-                        leadingIcon = { Icon(Icons.Filled.Palette, null, tint = if (!look.isPlain(ilog)) MARK_COLOR else Color.White) },
+                        leadingIcon = { Icon(Icons.Filled.Palette, null, tint = if (!look.isPlain(ilog)) palette.primary else palette.onSurface) },
                         colors = chipColors,
                     )
                 }
@@ -1321,7 +1355,7 @@ private fun VideoPreview(
                         selected = false,
                         onClick = { if (pieces.isEmpty()) trimWhole() else askTrim = true },
                         label = { Text(tr("Обрезать", "Trim")) },
-                        leadingIcon = { Icon(Icons.Filled.ContentCut, null, tint = Color.White) },
+                        leadingIcon = { Icon(Icons.Filled.ContentCut, null, tint = palette.onSurface) },
                         colors = chipColors,
                     )
                 }
@@ -1342,7 +1376,7 @@ private fun VideoPreview(
             )
         } else if (film) {
             if (highlightsOpen) {
-                Column(Modifier.fillMaxWidth().background(Color.Black)) {
+                Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
                     EditorPlaybackControls(
                         position = { filmPos },
                         durationMs = durationMs,
@@ -1394,18 +1428,18 @@ private fun VideoPreview(
                         }
                     },
                     onDelete = { i -> commit(pieces.filterIndexed { j, _ -> j != i }, null) },
-                    onReset = { commit(null, null) },
-                    onDone = { initialSelectionPending = false; editing = false },
+                    onReset = if (onProjectTrimDone == null) ({ commit(null, null) }) else null,
+                    onDone = onProjectTrimDone ?: { initialSelectionPending = false; editing = false },
                 )
             } else {
                 Row(
-                    Modifier.fillMaxWidth().background(Color.Black).navigationBarsPadding().padding(horizontal = 8.dp),
+                    Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).navigationBarsPadding().padding(horizontal = 8.dp),
                     horizontalArrangement = Arrangement.End,
                 ) {
                     TextButton({ editing = true }) {
-                        Icon(Icons.Filled.Edit, null, Modifier.size(18.dp), tint = MARK_COLOR)
+                        Icon(Icons.Filled.Edit, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(tr("Править куски", "Edit pieces"), color = MARK_COLOR)
+                        Text(tr("Править куски", "Edit pieces"))
                     }
                 }
             }
@@ -1495,13 +1529,13 @@ private fun ColorPanel(
 ) {
     var filmTab by remember { mutableStateOf(false) }
     // The tabs stay; the sliders under them scroll. Before / after and «Готово» sit over the video.
-    Column(modifier.fillMaxWidth().background(Color.Black).navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
+    Column(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).navigationBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             val tabColors = FilterChipDefaults.filterChipColors(
                 containerColor = Color.Transparent,
-                labelColor = Color.White,
-                selectedContainerColor = Color(0x33FFFFFF),
-                selectedLabelColor = Color.White,
+                labelColor = MaterialTheme.colorScheme.onSurface,
+                selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                selectedLabelColor = MaterialTheme.colorScheme.onSurface,
             )
             // The chips scroll and the «Сбросить» button keeps its full width: in a long language the label
             // must not be squeezed into a second line (French «Réinitialiser» used to wrap its last letter).
@@ -1520,7 +1554,7 @@ private fun ColorPanel(
                     } else null,
                 )
             }
-            if (changed) TextButton(onReset) { Text(tr("Сбросить", "Reset"), color = Color.White, maxLines = 1) }
+            if (changed) TextButton(onReset) { Text(tr("Сбросить", "Reset"), color = MaterialTheme.colorScheme.onSurface, maxLines = 1) }
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             if (filmTab) {
@@ -1531,8 +1565,8 @@ private fun ColorPanel(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Switch(checked = clipping, onCheckedChange = { onClipping() })
                 Spacer(Modifier.width(10.dp))
-                Text(tr("Пересвет и провалы", "Clipping"), color = Color.White, fontSize = 13.sp)
-                Text(tr("  красным / синим", "  red / blue"), color = Color(0x99FFFFFF), fontSize = 12.sp, modifier = Modifier.weight(1f))
+                Text(tr("Пересвет и провалы", "Clipping"), color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp)
+                Text(tr("  красным / синим", "  red / blue"), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp, modifier = Modifier.weight(1f))
             }
             if (failed) {
                 Text(
@@ -1541,7 +1575,7 @@ private fun ColorPanel(
                     fontSize = 12.sp,
                 )
             }
-            Text(tr("Только для просмотра — файл не меняется", "For viewing — the file stays as shot"), color = Color(0x99FFFFFF), fontSize = 12.sp)
+            Text(tr("Только для просмотра — файл не меняется", "For viewing — the file stays as shot"), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
         }
     }
 }
@@ -1566,28 +1600,28 @@ private fun ColourActions(
         if (saving != null) {
             Text(
                 tr("Сохранение %s %%", "Saving %s %%").format(saving.percent),
-                color = Color.White,
+                color = MaterialTheme.colorScheme.onSurface,
                 fontSize = 12.sp,
-                modifier = Modifier.background(Color(0x99000000), RoundedCornerShape(12.dp)).padding(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(12.dp)).padding(horizontal = 10.dp, vertical = 6.dp),
             )
         }
-        val round = Modifier.background(Color(0x99000000), CircleShape)
+        val round = Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
         IconButton({
             vm.copyLook(look)
             android.widget.Toast.makeText(context, tr("Цвет скопирован — вставьте его в другом файле", "Colour copied — paste it in another file"), android.widget.Toast.LENGTH_SHORT).show()
         }, round) {
-            Icon(Icons.Filled.ContentCopy, tr("Копировать цвет", "Copy the colour"), tint = Color.White)
+            Icon(Icons.Filled.ContentCopy, tr("Копировать цвет", "Copy the colour"), tint = MaterialTheme.colorScheme.onSurface)
         }
         vm.copiedLook?.let { copied ->
             IconButton({
                 onPaste(copied)
                 android.widget.Toast.makeText(context, tr("Цвет вставлен", "Colour pasted"), android.widget.Toast.LENGTH_SHORT).show()
             }, round, enabled = copied != look) {
-                Icon(Icons.Filled.ContentPaste, tr("Вставить цвет", "Paste the colour"), tint = if (copied != look) Color.White else Color(0x66FFFFFF))
+                Icon(Icons.Filled.ContentPaste, tr("Вставить цвет", "Paste the colour"), tint = if (copied != look) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
             }
         }
-        IconButton(onBypass, Modifier.background(if (bypass) MARK_COLOR else Color(0x99000000), CircleShape)) {
-            Icon(Icons.Filled.Compare, tr("До / после", "Before / after"), tint = if (bypass) Color.Black else Color.White)
+        IconButton(onBypass, Modifier.background(if (bypass) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)) {
+            Icon(Icons.Filled.Compare, tr("До / после", "Before / after"), tint = if (bypass) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface)
         }
         Button(onDone) { Text(tr("Готово", "Done")) }
     }
@@ -1635,8 +1669,8 @@ private fun PhotoColourEditor(vm: CameraController, file: CameraFile, onLock: (B
                         Modifier.fillMaxSize().transformable(photoZoom, canPan = { zoom > 1f }),
                     )
                 }
-                failed -> Text(tr("Не удалось показать файл", "Couldn't show the file"), color = Color.White, modifier = Modifier.align(Alignment.Center))
-                else -> CircularProgressIndicator(color = Color.White, modifier = Modifier.align(Alignment.Center))
+                failed -> Text(tr("Не удалось показать файл", "Couldn't show the file"), color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.align(Alignment.Center))
+                else -> CircularProgressIndicator(color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.align(Alignment.Center))
             }
             ColourActions(
                 vm, look, bypass,
@@ -1674,7 +1708,7 @@ private fun LightSliders(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Switch(checked = look.lut, onCheckedChange = { onLook(look.copy(lut = it)) })
             Spacer(Modifier.width(10.dp))
-            Text("I-Log → Rec.709", color = Color.White, fontSize = 13.sp)
+            Text("I-Log → Rec.709", color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp)
         }
     }
     // Every slider shows as it moves (the effects read their settings on each frame).
@@ -1721,14 +1755,14 @@ private fun FilmSliders(look: ColorLook, onLook: (ColorLook) -> Unit, onFilmLive
                 onClick = { onLook(look.copy(preset = l.ordinal)) },
                 label = { Text(tr(l.ru, l.en)) },
                 colors = FilterChipDefaults.filterChipColors(
-                    containerColor = Color.Transparent, labelColor = Color.White,
-                    selectedContainerColor = Color(0x33FFFFFF), selectedLabelColor = MARK_COLOR,
+                    containerColor = Color.Transparent, labelColor = MaterialTheme.colorScheme.onSurface,
+                    selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer, selectedLabelColor = MARK_COLOR,
                 ),
             )
         }
     }
     if (preset != Look.NONE) {
-        Text(tr(preset.aboutRu, preset.aboutEn), color = Color(0xCCFFFFFF), fontSize = 12.sp)
+        Text(tr(preset.aboutRu, preset.aboutEn), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
         LookSlider(tr("Сила", "Strength"), look.presetStrength, 0f..1f, ::percent, live = { onFilmLive(look.copy(presetStrength = it)) }) {
             onLook(look.copy(presetStrength = it))
         }
@@ -1764,9 +1798,9 @@ private fun LookSlider(
 ) {
     var v by remember(value) { mutableFloatStateOf(value) }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(name, color = Color.White, fontSize = 13.sp, modifier = Modifier.width(104.dp))
+        Text(name, color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp, modifier = Modifier.width(104.dp))
         Slider(v, { v = it; live(it) }, Modifier.weight(1f), valueRange = range, onValueChangeFinished = { onSet(v) })
-        Text(label(v), color = Color(0xCCFFFFFF), fontSize = 12.sp, modifier = Modifier.width(44.dp), textAlign = TextAlign.End)
+        Text(label(v), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp, modifier = Modifier.width(44.dp), textAlign = TextAlign.End)
     }
 }
 
@@ -1791,14 +1825,14 @@ private fun FilmStrip(pieces: List<Highlight>, frames: List<ImageBitmap?>, curre
     LaunchedEffect(current) { if (current >= 0) state.animateScrollToItem(maxOf(0, current - 1)) }
     LazyRow(
         state = state,
-        modifier = Modifier.fillMaxWidth().background(Color.Black).navigationBarsPadding().padding(vertical = 10.dp),
+        modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).navigationBarsPadding().padding(vertical = 10.dp),
         contentPadding = PaddingValues(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         itemsIndexed(pieces) { i, piece ->
             Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable { onPick(i) }) {
                 Box(
-                    Modifier.size(112.dp, 63.dp).clip(RoundedCornerShape(6.dp)).background(Color(0xFF222222))
+                    Modifier.size(112.dp, 63.dp).clip(RoundedCornerShape(6.dp)).background(MaterialTheme.colorScheme.surfaceVariant)
                         .border(2.dp, if (i == current) MARK_COLOR else Color.Transparent, RoundedCornerShape(6.dp)),
                 ) {
                     frames.getOrNull(i)?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
@@ -1810,7 +1844,8 @@ private fun FilmStrip(pieces: List<Highlight>, frames: List<ImageBitmap?>, curre
                         modifier = Modifier.align(Alignment.BottomEnd).background(Color(0x99000000)).padding(horizontal = 4.dp),
                     )
                 }
-                Text(clock(piece.startMs), color = if (i == current) MARK_COLOR else Color(0xCCFFFFFF), fontSize = 12.sp)
+                Text(clock(piece.startMs), color = if (i == current) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
             }
         }
     }
@@ -1839,7 +1874,7 @@ private fun TimelineEditor(
     onSplit: (Long) -> Unit,
     onAdd: (Long) -> Unit,
     onDelete: (Int) -> Unit,
-    onReset: () -> Unit,
+    onReset: (() -> Unit)?,
     onDone: () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -1893,7 +1928,8 @@ private fun TimelineEditor(
         for (t in wanted) vm.timelineFrame(file, t)?.let { frames[t] = it }
     }
 
-    Column(Modifier.fillMaxWidth().background(Color.Black).navigationBarsPadding().padding(vertical = 6.dp)) {
+    val palette = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().background(palette.surface).navigationBarsPadding().padding(vertical = 6.dp)) {
         EditorPlaybackControls(
             position = { pos },
             durationMs = durationMs,
@@ -1920,7 +1956,7 @@ private fun TimelineEditor(
         // Where the playhead is, and the selected piece.
         Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
             val sel = shown.getOrNull(current)
-            Text(clockTenths(pos), color = Color.White, fontSize = 13.sp)
+            Text(clockTenths(pos), color = palette.onSurface, fontSize = 13.sp)
             Text(
                 if (sel != null) {
                     "   ${clockTenths(sel.startMs)} – ${clockTenths(sel.endMs!!)} · " + "%.1f ".format((sel.endMs - sel.startMs) / 1000.0) + tr("с", "s")
@@ -1929,13 +1965,13 @@ private fun TimelineEditor(
                 } else {
                     "   " + tr("Коснитесь куска, чтобы править", "Tap a piece to edit it")
                 },
-                color = if (sel != null) MARK_COLOR else Color(0xCCFFFFFF),
+                color = if (sel != null) palette.primary else palette.onSurfaceVariant,
                 fontSize = 13.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (pieces.isNotEmpty()) Button(onDone, Modifier.padding(start = 8.dp)) { Text(tr("Готово", "Done")) }
+            Button(onDone, Modifier.padding(start = 8.dp)) { Text(tr("Готово", "Done")) }
         }
         Box(
             Modifier.fillMaxWidth().height(TIMELINE_HEIGHT).onSizeChanged { widthPx = it.width }
@@ -2001,7 +2037,7 @@ private fun TimelineEditor(
                     // A dark gap between frames, so each one's edges show.
                     val img = frames[t]
                     if (img == null) {
-                        drawRect(Color(0xFF262626), Offset(left, stripTop), Size(right - left - FRAME_GAP_PX, stripH))
+                        drawRect(palette.surfaceVariant, Offset(left, stripTop), Size(right - left - FRAME_GAP_PX, stripH))
                     } else {
                         drawCover(img, left, stripTop, right - left - FRAME_GAP_PX, stripH)
                     }
@@ -2011,7 +2047,7 @@ private fun TimelineEditor(
                     if (ks.size > 1 && (ks[1] - ks[0]) * ppm >= 6f) {
                         for (k in ks) {
                             val kx = x(k)
-                            if (kx in 0f..size.width) drawLine(Color(0xCCFFFFFF), Offset(kx, 0f), Offset(kx, stripTop - 2), 2f)
+                            if (kx in 0f..size.width) drawLine(palette.onSurfaceVariant, Offset(kx, 0f), Offset(kx, stripTop - 2), 2f)
                         }
                     }
                 }
@@ -2031,7 +2067,9 @@ private fun TimelineEditor(
                     drawPath(Path().apply { moveTo(right, stripTop); lineTo(right - t, stripTop); lineTo(right, stripTop + t); close() }, edge)
                     if (i == current) drawRect(edge, Offset(left, stripTop), Size(right - left, stripH), style = Stroke(2f))
                 }
-                drawLine(Color.White, Offset(cx, 0f), Offset(cx, size.height), 4f)
+                drawLine(palette.primary, Offset(cx, 0f), Offset(cx, stripTop), 4f)
+                drawLine(Color.Black, Offset(cx, stripTop), Offset(cx, size.height), 6f)
+                drawLine(Color.White, Offset(cx, stripTop), Offset(cx, size.height), 3f)
             }
             // Handles on the selected piece's edges.
             val sel = shown.getOrNull(current)
@@ -2091,17 +2129,14 @@ private fun TimelineEditor(
             }
         }
         val targets = Highlights.cursorTargets(pieces, current, pos, durationMs.takeIf { it > 0 })
-        val commandColors = androidx.compose.material3.ButtonDefaults.textButtonColors(
-            contentColor = Color.White, disabledContentColor = Color.White.copy(alpha = 0.38f),
-        )
         Row(
             Modifier.padding(horizontal = 8.dp).horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextButton({ onSplit(pos) }, enabled = targets.split != null, colors = commandColors) {
+            TextButton({ onSplit(pos) }, enabled = targets.split != null) {
                 Text(tr("Разделить", "Split"))
             }
-            TextButton({ onAdd(pos) }, enabled = targets.canAdd, colors = commandColors) {
+            TextButton({ onAdd(pos) }, enabled = targets.canAdd) {
                 Text(tr("+ Кусок", "+ Piece"))
             }
             TextButton(
@@ -2109,17 +2144,15 @@ private fun TimelineEditor(
                     targets.start?.let { i -> onChange(i, pieces[i].copy(startMs = pos)) }
                 },
                 enabled = targets.start != null,
-                colors = commandColors,
             ) { Text(tr("Начать тут", "Start here")) }
             TextButton(
                 onClick = {
                     targets.end?.let { i -> onChange(i, pieces[i].copy(endMs = pos)) }
                 },
                 enabled = targets.end != null,
-                colors = commandColors,
             ) { Text(tr("Закончить тут", "End here")) }
-            if (current in pieces.indices) TextButton({ deleting = pieces[current] }) { Text(tr("Удалить", "Delete"), color = Color.White) }
-            if (edited) TextButton(onReset) { Text(tr("Как на камере", "As on camera"), color = Color.White) }
+            if (current in pieces.indices) TextButton({ deleting = pieces[current] }) { Text(tr("Удалить", "Delete")) }
+            if (edited && onReset != null) TextButton(onReset) { Text(tr("Как на камере", "As on camera")) }
         }
     }
     deleting?.let { piece ->
@@ -2175,7 +2208,7 @@ private fun EditorPlaybackControls(
             Icon(
                 if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                 if (playing) tr("Пауза", "Pause") else tr("Воспроизвести", "Play"),
-                tint = Color.White,
+                tint = MaterialTheme.colorScheme.onSurface,
             )
         }
         Slider(
@@ -2185,31 +2218,28 @@ private fun EditorPlaybackControls(
             valueRange = 0f..duration.toFloat(),
             enabled = enabled,
             modifier = Modifier.weight(1f),
-            thumb = { Box(Modifier.size(14.dp).background(Color.White, CircleShape)) },
+            thumb = { Box(Modifier.size(14.dp).background(MaterialTheme.colorScheme.primary, CircleShape)) },
             track = { EditorSeekTrack(pos, duration, pieces) },
         )
         Text(
             "${clock(pos)} / ${clock(durationMs)}",
             Modifier.padding(start = 10.dp),
-            color = Color.White,
+            color = MaterialTheme.colorScheme.onSurface,
             fontSize = 12.sp,
             maxLines = 1,
         )
     }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-        val colors = androidx.compose.material3.IconButtonDefaults.iconButtonColors(
-            contentColor = Color.White, disabledContentColor = Color.White.copy(alpha = 0.38f),
-        )
-        IconButton({ onJump(0L) }, enabled = enabled && pos > 0L, colors = colors) {
+        IconButton({ onJump(0L) }, enabled = enabled && pos > 0L) {
             Icon(Icons.Filled.SkipPrevious, tr("В начало файла", "Go to start of file"))
         }
-        IconButton({ previous?.let(onJump) }, enabled = enabled && previous != null, colors = colors) {
+        IconButton({ previous?.let(onJump) }, enabled = enabled && previous != null) {
             Icon(Icons.Filled.KeyboardArrowLeft, tr("К предыдущей границе", "Go to previous boundary"))
         }
-        IconButton({ next?.let(onJump) }, enabled = enabled && next != null, colors = colors) {
+        IconButton({ next?.let(onJump) }, enabled = enabled && next != null) {
             Icon(Icons.Filled.KeyboardArrowRight, tr("К следующей границе", "Go to next boundary"))
         }
-        IconButton({ onJump(durationMs) }, enabled = enabled && pos < durationMs, colors = colors) {
+        IconButton({ onJump(durationMs) }, enabled = enabled && pos < durationMs) {
             Icon(Icons.Filled.SkipNext, tr("В конец файла", "Go to end of file"))
         }
     }
@@ -2217,11 +2247,12 @@ private fun EditorPlaybackControls(
 
 @Composable
 private fun EditorSeekTrack(pos: Long, duration: Long, pieces: List<Highlight>) {
+    val palette = MaterialTheme.colorScheme
     Canvas(Modifier.fillMaxWidth().height(6.dp)) {
         fun x(ms: Long): Float = size.width * (ms.coerceIn(0L, duration).toFloat() / duration)
         val corner = CornerRadius(size.height / 2f)
-        drawRoundRect(Color(0xFF454545), cornerRadius = corner)
-        drawRoundRect(Color.White, size = Size(x(pos), size.height), cornerRadius = corner)
+        drawRoundRect(palette.surfaceVariant, cornerRadius = corner)
+        drawRoundRect(palette.primary, size = Size(x(pos), size.height), cornerRadius = corner)
         for (piece in pieces) {
             val left = x(piece.startMs)
             val right = x(piece.endMs ?: continue)

@@ -8,7 +8,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.verticalDrag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,6 +38,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.Slider
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -54,6 +56,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
@@ -101,27 +104,56 @@ import kotlin.math.roundToLong
 
 @Composable
 internal fun CaptionPicture(cues: List<PositionedText>, at: () -> Long, draft: ProjectTextCue?,
-                            onMove: ((Float, Float) -> Unit)?, aspect: Float, modifier: Modifier) {
+                            onMove: ((ProjectTextCue) -> Unit)?, onDraftMove: (ProjectTextCue) -> Unit,
+                            aspect: Float, modifier: Modifier) {
     val assets = LocalContext.current.assets
     val painter = remember(assets) { CaptionPainter(assets) }
     val moved by rememberUpdatedState(onMove)
-    Canvas(modifier.then(if (draft == null || onMove == null) Modifier else Modifier.pointerInput(draft.id) {
-        detectDragGestures { change, delta ->
-            change.consume()
+    val draftMoved by rememberUpdatedState(onDraftMove)
+    val activeAt by rememberUpdatedState(newValue = {
+        val time = at()
+        listOfNotNull(draft) + cues.filter { time in it.fromMs until it.untilMs && it.cue.id != draft?.id }.map { it.cue }
+    })
+    var carried by remember { mutableStateOf<ProjectTextCue?>(null) }
+    Canvas(modifier.then(if (onMove == null) Modifier else Modifier.pointerInput(draft?.id, aspect) {
+        awaitEachGesture {
+            val down = awaitFirstDown()
             val width = minOf(size.width.toFloat(), size.height * aspect).coerceAtLeast(1f)
             val height = width / aspect
-            moved?.invoke(delta.x / width, delta.y / height)
+            val cue = painter.hit(width, height, activeAt(), down.position.x - (size.width - width) / 2f,
+                down.position.y - (size.height - height) / 2f, 10.dp.toPx())
+                ?: return@awaitEachGesture
+            if (draft != null && cue.id != draft.id) return@awaitEachGesture
+            var y = cue.style.y
+            fun move(distance: Float) {
+                y = (y + distance / height).coerceIn(0f, 1f)
+                carried = cue.copy(style = cue.style.copy(y = y))
+            }
+            try {
+                val drag = awaitVerticalTouchSlopOrCancellation(down.id) { change, overSlop ->
+                    change.consume()
+                    move(overSlop)
+                } ?: return@awaitEachGesture
+                val ended = verticalDrag(drag.id) { change ->
+                    move(change.position.y - change.previousPosition.y)
+                    change.consume()
+                }
+                if (ended && y != cue.style.y) carried?.let {
+                    if (draft == null) moved?.invoke(it) else draftMoved(it)
+                }
+            } finally {
+                carried = null
+            }
         }
     })) {
-        val time = at()
-        val active = cues.filter { time in it.fromMs until it.untilMs && it.cue.id != draft?.id }.map { it.cue }
+        val active = activeAt().map { cue -> carried?.takeIf { it.id == cue.id } ?: cue }
         val width = minOf(size.width, size.height * aspect)
         val height = width / aspect
         drawIntoCanvas {
             val canvas = it.nativeCanvas
             canvas.save()
             canvas.translate((size.width - width) / 2f, (size.height - height) / 2f)
-            painter.draw(canvas, width, height, listOfNotNull(draft) + active)
+            painter.draw(canvas, width, height, active)
             canvas.restore()
         }
     }
@@ -129,22 +161,31 @@ internal fun CaptionPicture(cues: List<PositionedText>, at: () -> Long, draft: P
 
 @Composable
 internal fun CaptionTools(onAdd: () -> Unit, onAddTitle: () -> Unit, onAutomatic: () -> Unit, onSelected: (() -> Unit)?,
-                          onEdit: (() -> Unit)?, onClear: (() -> Unit)?, onClose: () -> Unit) {
+                          selectedKind: TextCueKind?, inGroup: Boolean, onEdit: (() -> Unit)?, onClear: (() -> Unit)?,
+                          onClose: () -> Unit) {
     var confirmClear by remember { mutableStateOf(false) }
     PickerSheet(onDismiss = onClose) {
         Column(Modifier.fillMaxWidth().padding(16.dp)) {
             Text(tr("Текст", "Text"), style = MaterialTheme.typography.titleLarge)
-            TextButton(onAdd) { Text(tr("+ Текст", "+ Text")) }
-            TextButton(onAddTitle) { Text(tr("Заголовок", "Title")) }
+            TextButton(onAdd) { Text(tr("+ Субтитр", "+ Subtitle")) }
+            TextButton(onAddTitle) { Text("+ " + tr("Заголовок", "Title")) }
             TextButton(onAutomatic) { Text(tr("Автосубтитры", "Auto captions")) }
             if (onSelected != null) TextButton(onSelected) { Text(tr("Авто по выделенному", "Auto from selection")) }
-            if (onEdit != null) TextButton(onEdit) { Text(tr("Править текст", "Edit text")) }
-            if (onClear != null) TextButton({ confirmClear = true }) { Text(tr("Очистить все", "Clear all")) }
+            if (onEdit != null) TextButton(onEdit) {
+                Text(if (selectedKind == TextCueKind.TITLE) tr("Править заголовок", "Edit title") else tr("Править субтитр", "Edit subtitle"))
+            }
+            if (onClear != null) TextButton({ confirmClear = true }) { Text(tr("Удалить все субтитры", "Delete all subtitles")) }
         }
     }
     if (confirmClear && onClear != null) AlertDialog(
         onDismissRequest = { confirmClear = false },
         title = { Text(tr("Удалить все субтитры?", "Delete all captions?")) },
+        text = {
+            Text(if (inGroup) tr("Будут удалены ручные и автоматические субтитры этой группы.",
+                "This removes manual and automatic subtitles in this group.")
+            else tr("Будут удалены ручные и автоматические субтитры всего проекта, включая группы мультикама.",
+                "This removes manual and automatic subtitles throughout the project, including multicam groups."))
+        },
         confirmButton = { TextButton(onClear) { Text(tr("Удалить", "Delete")) } },
         dismissButton = { TextButton({ confirmClear = false }) { Text(tr("Отмена", "Cancel")) } },
     )
@@ -152,95 +193,118 @@ internal fun CaptionTools(onAdd: () -> Unit, onAddTitle: () -> Unit, onAutomatic
 
 @Composable
 internal fun CaptionEditor(cue: ProjectTextCue, onUpdate: (ProjectTextCue) -> Unit,
-                           styleTargetCount: Int, onSave: (Boolean) -> Unit, onDelete: (() -> Unit)?, onClose: () -> Unit) {
+                           styleTargetCount: Int, onSave: (Boolean, Boolean) -> Unit, onDelete: (() -> Unit)?,
+                           onClose: () -> Unit, modifier: Modifier = Modifier) {
     var applyAll by remember(cue.id) { mutableStateOf(false) }
+    var applyHeight by remember(cue.id) { mutableStateOf(false) }
     var deleting by remember(cue.id) { mutableStateOf(false) }
     var colors by remember(cue.id) { mutableStateOf<Boolean?>(null) }
     val title = cue.kind == TextCueKind.TITLE
     var presets by remember(cue.id) { mutableStateOf(title) }
     val style = cue.style
     val assets = LocalContext.current.assets
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
-        OutlinedTextField(cue.text, { onUpdate(cue.copy(text = it.take(240))) }, Modifier.fillMaxWidth(),
-            label = { Text(if (title) tr("Заголовок", "Title") else tr("Текст", "Text")) }, minLines = 1, maxLines = 2)
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            val fonts = listOf(CaptionFont.MANROPE, CaptionFont.RUBIK, CaptionFont.OSWALD, CaptionFont.PLAYFAIR,
-                CaptionFont.SANS, CaptionFont.SERIF, CaptionFont.MONO)
-            (if (style.font == CaptionFont.BOLD) listOf(CaptionFont.BOLD) + fonts else fonts).forEach { font ->
-                val label = when (font) {
-                    CaptionFont.MANROPE -> "Manrope"
-                    CaptionFont.RUBIK -> "Rubik"
-                    CaptionFont.OSWALD -> "Oswald"
-                    CaptionFont.PLAYFAIR -> "Playfair"
-                    CaptionFont.SANS -> tr("Системный", "System")
-                    CaptionFont.BOLD -> tr("Системный", "System")
-                    CaptionFont.SERIF -> tr("С засечками", "Serif")
-                    CaptionFont.MONO -> tr("Моно", "Mono")
-                }
-                val sampleStyle = style.copy(font = font, weight = null)
-                val family = remember(assets, font) { FontFamily(captionTypeface(assets, sampleStyle)) }
-                FilterChip(style.font == font, { onUpdate(cue.copy(style = sampleStyle)) }, label = {
-                    Column(Modifier.padding(vertical = 5.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("Аа", fontFamily = family, fontSize = 21.sp)
-                        Text(label, style = MaterialTheme.typography.labelSmall)
+    Column(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)
+        .padding(horizontal = 12.dp, vertical = 4.dp)) {
+        Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) {
+            OutlinedTextField(cue.text, { onUpdate(cue.copy(text = it.take(240))) }, Modifier.fillMaxWidth(),
+                label = { Text(if (title) tr("Заголовок", "Title") else tr("Текст", "Text")) }, minLines = 1, maxLines = 2)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(tr("Размер", "Size"))
+                Slider(style.scale, { onUpdate(cue.copy(style = style.copy(scale = it))) },
+                    Modifier.weight(1f), valueRange = CaptionStyle.MIN_SCALE..CaptionStyle.MAX_SCALE)
+                Text("${(style.scale * 100).roundToInt()}%")
+            }
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val fonts = listOf(CaptionFont.MANROPE, CaptionFont.RUBIK, CaptionFont.OSWALD, CaptionFont.PLAYFAIR,
+                    CaptionFont.SANS, CaptionFont.SERIF, CaptionFont.MONO)
+                (if (style.font == CaptionFont.BOLD) listOf(CaptionFont.BOLD) + fonts else fonts).forEach { font ->
+                    val label = when (font) {
+                        CaptionFont.MANROPE -> "Manrope"
+                        CaptionFont.RUBIK -> "Rubik"
+                        CaptionFont.OSWALD -> "Oswald"
+                        CaptionFont.PLAYFAIR -> "Playfair"
+                        CaptionFont.SANS -> tr("Системный", "System")
+                        CaptionFont.BOLD -> tr("Системный", "System")
+                        CaptionFont.SERIF -> tr("С засечками", "Serif")
+                        CaptionFont.MONO -> tr("Моно", "Mono")
                     }
-                })
+                    val sampleStyle = style.copy(font = font, weight = null)
+                    val family = remember(assets, font) { FontFamily(captionTypeface(assets, sampleStyle)) }
+                    FilterChip(style.font == font, { onUpdate(cue.copy(style = sampleStyle)) }, label = {
+                        Column(Modifier.padding(vertical = 5.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("Аа", fontFamily = family, fontSize = 21.sp)
+                            Text(label, style = MaterialTheme.typography.labelSmall)
+                        }
+                    })
+                }
             }
-        }
-        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
-            FilterChip(style.fontWeight >= 650, { onUpdate(cue.copy(style = style.copy(weight = if (style.fontWeight >= 650) 400 else 700))) },
-                label = { Text(tr("Жирный", "Bold")) })
-            TextButton({ presets = !presets; colors = null }) { Text(tr("Стиль", "Style")) }
-            TextButton({ colors = if (colors == true) null else true; presets = false }) {
-                CaptionColorLabel(style.color, tr("Цвет текста", "Text color"))
+            Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+                FilterChip(style.fontWeight >= 650, { onUpdate(cue.copy(style = style.copy(weight = if (style.fontWeight >= 650) 400 else 700))) },
+                    label = { Text(tr("Жирный", "Bold")) })
+                TextButton({ presets = !presets; colors = null }) { Text(tr("Стиль", "Style")) }
+                TextButton({ colors = if (colors == true) null else true; presets = false }) {
+                    CaptionColorLabel(style.color, tr("Цвет текста", "Text color"))
+                }
+                TextButton({ colors = if (colors == false) null else false; presets = false }) {
+                    CaptionColorLabel(style.background, tr("Фон", "Background"))
+                }
             }
-            TextButton({ colors = if (colors == false) null else false; presets = false }) {
-                CaptionColorLabel(style.background, tr("Фон", "Background"))
+            if (presets) {
+                if (title) TitlePresetPicker(style) { onUpdate(cue.copy(style = it.style)) }
+                else CaptionPresetPicker(CaptionPreset.entries.firstOrNull { it.style.copy(x = style.x, y = style.y) == style }) {
+                    onUpdate(cue.copy(style = it.style.copy(x = style.x, y = style.y)))
+                }
             }
-        }
-        if (presets) {
-            if (title) TitlePresetPicker(style) { onUpdate(cue.copy(style = it.style)) }
-            else CaptionPresetPicker(CaptionPreset.entries.firstOrNull { it.style.copy(x = style.x, y = style.y) == style }) {
-                onUpdate(cue.copy(style = it.style.copy(x = style.x, y = style.y)))
-            }
-        }
-        colors?.let { textColor ->
-            val palette = if (textColor) captionPalette else listOf(0, 0xd9000000.toInt()) + captionPalette
-            Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                palette.chunked(8).forEach { row ->
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        row.forEach { value ->
-                            val label = if (value == 0) tr("Без фона", "No background")
-                                else "#%06X".format(value and 0xffffff)
-                            val selected = value == if (textColor) style.color else style.background
-                            Box(Modifier.size(36.dp).clickable(role = Role.Button) {
-                                val changed = if (textColor) style.withTextColor(value) else style.withBackground(value)
-                                onUpdate(cue.copy(style = changed))
-                            }.semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
-                                Box(Modifier.size(30.dp).background(Color(value), CircleShape)
-                                    .border(if (selected) 2.dp else 1.dp,
-                                        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape),
-                                    contentAlignment = Alignment.Center) {
-                                    if (value == 0) Text("∅")
-                                    else if (selected) Text("✓", color = Color(captionContrastColor(value)))
+            colors?.let { textColor ->
+                val palette = if (textColor) captionPalette else listOf(0, 0xd9000000.toInt()) + captionPalette
+                Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                    palette.chunked(8).forEach { row ->
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            row.forEach { value ->
+                                val label = if (value == 0) tr("Без фона", "No background")
+                                    else "#%06X".format(value and 0xffffff)
+                                val selected = value == if (textColor) style.color else style.background
+                                Box(Modifier.size(36.dp).clickable(role = Role.Button) {
+                                    val changed = if (textColor) style.withTextColor(value) else style.withBackground(value)
+                                    onUpdate(cue.copy(style = changed))
+                                }.semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
+                                    Box(Modifier.size(30.dp).background(Color(value), CircleShape)
+                                        .border(if (selected) 2.dp else 1.dp,
+                                            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, CircleShape),
+                                        contentAlignment = Alignment.Center) {
+                                        if (value == 0) Text("∅")
+                                        else if (selected) Text("✓", color = Color(captionContrastColor(value)))
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            if (styleTargetCount > 1) Row(Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(applyAll, { applyAll = !applyAll },
+                    label = {
+                        val label = if (cue.kind == TextCueKind.TITLE) tr("Стиль всех заголовков", "Style all titles")
+                            else tr("Стиль всех субтитров", "Style all subtitles")
+                        Text("$label ($styleTargetCount)")
+                    })
+                if (!title) FilterChip(applyHeight, { applyHeight = !applyHeight },
+                    label = { Text(tr("Одна высота для всех субтитров", "Same height for all subtitles")) })
+            }
         }
-        if (styleTargetCount > 1) FilterChip(applyAll, { applyAll = !applyAll },
-            label = { Text(tr("Применить стиль ко всем", "Apply style to all") + " ($styleTargetCount)") })
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
             if (onDelete != null) TextButton({ deleting = true }) { Text(tr("Удалить", "Delete")) }
             TextButton(onClose) { Text(tr("Отмена", "Cancel")) }
-            FilledTonalButton({ onSave(applyAll) }, enabled = cue.text.isNotBlank()) { Text(tr("Сохранить", "Save")) }
+            FilledTonalButton({ onSave(applyAll, applyHeight) }, enabled = cue.text.isNotBlank()) { Text(tr("Сохранить", "Save")) }
         }
     }
     if (deleting && onDelete != null) AlertDialog(
-        onDismissRequest = { deleting = false }, title = { Text(tr("Удалить текст?", "Delete text?")) },
+        onDismissRequest = { deleting = false },
+        title = { Text(if (cue.kind == TextCueKind.TITLE) tr("Удалить заголовок?", "Delete title?")
+            else tr("Удалить субтитр?", "Delete subtitle?")) },
         confirmButton = { TextButton(onDelete) { Text(tr("Удалить", "Delete")) } },
         dismissButton = { TextButton({ deleting = false }) { Text(tr("Отмена", "Cancel")) } },
     )
@@ -538,6 +602,7 @@ internal fun CaptionLane(cues: List<PositionedText>, selected: String?, vertical
     val conflict = MaterialTheme.colorScheme.tertiaryContainer
     val conflictBorder = MaterialTheme.colorScheme.tertiary
     val background = MaterialTheme.colorScheme.surfaceVariant
+    val titleBorder = if (background.luminance() < 0.4f) Color(0xFFFFC45B) else Color(0xFF865400)
     val label = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSecondaryContainer)
     val titleLabel = label.copy(color = MaterialTheme.colorScheme.onPrimaryContainer)
     val conflictLabel = label.copy(color = MaterialTheme.colorScheme.onTertiaryContainer)
@@ -653,7 +718,12 @@ internal fun CaptionLane(cues: List<PositionedText>, selected: String?, vertical
             drawRect(fill, Offset(left, top), Size(width, blockHeight), alpha = opacity)
             val stroke = minOf(width / 2f, if (chosen) 3.dp.toPx() else 2.dp.toPx())
             drawRect(
-                color = if (chosen) active else if (overlaps) conflictBorder else normalBorder,
+                color = when {
+                    title -> titleBorder
+                    chosen -> active
+                    overlaps -> conflictBorder
+                    else -> normalBorder
+                },
                 topLeft = Offset(left + stroke / 2f, top + stroke / 2f),
                 size = Size(width - stroke, blockHeight - stroke),
                 style = Stroke(stroke),

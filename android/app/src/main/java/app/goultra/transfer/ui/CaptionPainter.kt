@@ -17,6 +17,7 @@ import app.goultra.transfer.camera.CaptionStyle
 import app.goultra.transfer.camera.captionContrastColor
 import app.goultra.transfer.camera.PositionedText
 import app.goultra.transfer.camera.ProjectTextCue
+import app.goultra.transfer.camera.TextCueKind
 import kotlin.math.abs
 
 internal fun captionTypeface(assets: AssetManager, style: CaptionStyle): Typeface {
@@ -44,20 +45,28 @@ internal class CaptionPainter(private val assets: AssetManager) {
 
     fun draw(canvas: Canvas, width: Float, height: Float, cues: List<ProjectTextCue>) {
         if (width <= 0f || height <= 0f || cues.isEmpty()) return
-        val frame = frameLayout?.takeIf { it.width == width && it.height == height && it.cues == cues }
-            ?: FrameLayout(width, height, cues, layoutFrame(width, height, cues)).also { frameLayout = it }
-        for ((cue, layout, x, padding, box) in frame.placements) {
+        for ((cue, layout, x, padding, box) in placements(width, height, cues)) {
             val y = box.top + padding * 0.35f
             drawCaption(canvas, cue, layout, x, y, padding)
         }
     }
 
+    fun hit(width: Float, height: Float, cues: List<ProjectTextCue>, x: Float, y: Float, padding: Float): ProjectTextCue? =
+        placements(width, height, cues).lastOrNull { (_, _, _, _, box) ->
+            x in box.left - padding..box.right + padding && y in box.top - padding..box.bottom + padding
+        }?.cue
+
+    private fun placements(width: Float, height: Float, cues: List<ProjectTextCue>): List<Placement> =
+        (frameLayout?.takeIf { it.width == width && it.height == height && it.cues == cues }
+            ?: FrameLayout(width, height, cues, layoutFrame(width, height, cues)).also { frameLayout = it }).placements
+
     private fun layoutFrame(width: Float, height: Float, cues: List<ProjectTextCue>): List<Placement> {
         val placed = ArrayList<Placement>(cues.size)
+        val ordered = cues.sortedBy { it.kind != TextCueKind.TITLE }
         // Reduce all captions together if the composition is too crowded at the chosen sizes.
         for (scale in listOf(1f, 0.8f, 0.64f, 0.5f)) {
             placed.clear()
-            for (cue in cues) measure(cue, width, height, scale, placed)?.let(placed::add)
+            for (cue in ordered) measure(cue, width, height, scale, placed)?.let(placed::add)
             if (placed.size == cues.size) break
         }
         return placed

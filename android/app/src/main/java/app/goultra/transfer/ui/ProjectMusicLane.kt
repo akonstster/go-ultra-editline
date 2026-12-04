@@ -62,8 +62,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import app.goultra.transfer.camera.MusicGrid
 import app.goultra.transfer.camera.Project
-import app.goultra.transfer.camera.ProjectMusic
 import app.goultra.transfer.camera.ProjectAudioClip
+import app.goultra.transfer.camera.ProjectVideoOverlay
 import app.goultra.transfer.camera.MulticamGroup
 import kotlin.math.roundToInt
 
@@ -75,13 +75,14 @@ private enum class Sheet { NONE, SOUND, TEMPO, MONTAGE, HISTORY }
  */
 @Composable
 internal fun ProjectMusicLane(
-    vm: CameraController, p: Project, clockMs: Long, choosingAudio: Boolean,
+    vm: CameraController, p: Project, audio: ProjectAudioClip?, clockMs: Long, choosingAudio: Boolean,
+    selectedOverlayId: String?,
     groupId: String?,
     onChooseAudio: (Boolean) -> Unit, onOpenDrops: () -> Unit, onOpenMulticam: () -> Unit,
     onVoiceover: () -> Unit,
     onOpenCaptions: () -> Unit,
+    onOpenVideo: () -> Unit,
 ) {
-    val audio = vm.activeAudioClip(p)
     val music = audio?.source
     val tracks = p.audioClips.map { it.source }.distinctBy { it.uri }
     LaunchedEffect(tracks.map { it.uri }) { tracks.forEach(vm::analyseMusic) }
@@ -90,6 +91,10 @@ internal fun ProjectMusicLane(
     // The wave is written before the grid and drops are saved: the lane must not stop saying «analysing» at the wave.
     val analysing = music != null && music.uri in vm.musicAnalysing
     var sheet by remember { mutableStateOf(Sheet.NONE) }
+    var sheetAudioId by remember { mutableStateOf<String?>(null) }
+    var sheetOverlayId by remember { mutableStateOf<String?>(null) }
+    val sheetAudio = p.audioClips.firstOrNull { it.id == sheetAudioId }
+    val sheetOverlay = p.videoOverlays.firstOrNull { it.id == sheetOverlayId }
 
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)) {
         // An explicit panel with a scrolling row: three equal-weight buttons squeezed the last one («Монтаж» was cut)
@@ -113,12 +118,20 @@ internal fun ProjectMusicLane(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Tool(tr("Звук", "Sound"), Icons.Filled.VolumeUp) { sheet = Sheet.SOUND }
+                    Tool(tr("Видео", "Video"), Icons.Filled.Videocam, onClick = onOpenVideo)
+                    Tool(tr("Звук", "Sound"), Icons.Filled.VolumeUp) {
+                        sheetAudioId = audio?.id
+                        sheetOverlayId = selectedOverlayId
+                        sheet = Sheet.SOUND
+                    }
                     if (groupId == null) Tool(tr("Дубляж", "Voiceover"), Icons.Filled.Mic, onClick = onVoiceover)
                     Tool(tr("Текст", "Text"), androidx.compose.material.icons.Icons.Filled.Title, onClick = onOpenCaptions)
-                    Tool(tr("Темп", "Tempo"), Icons.Filled.Speed) { sheet = Sheet.TEMPO }
-                    if (audio != null) Tool(tr("Дропы", "Drops"), Icons.Filled.Diamond, onClick = onOpenDrops)
-                    Tool(tr("Монтаж", "Montage"), Icons.Filled.ContentCut) { sheet = Sheet.MONTAGE }
+                    Tool(tr("Темп", "Tempo"), Icons.Filled.Speed, enabled = audio != null) {
+                        sheetAudioId = audio?.id
+                        sheet = Sheet.TEMPO
+                    }
+                    Tool(tr("Дропы", "Drops"), Icons.Filled.Diamond, enabled = audio != null, onClick = onOpenDrops)
+                    Tool(tr("Автомонтаж", "Auto montage"), Icons.Filled.ContentCut) { sheet = Sheet.MONTAGE }
                     Tool(tr("История", "History"), Icons.Filled.History) { sheet = Sheet.HISTORY }
                     Tool(tr("Мультикам", "Multicam"), Icons.Filled.Videocam, onClick = onOpenMulticam)
                 }
@@ -126,8 +139,9 @@ internal fun ProjectMusicLane(
         }
     }
     when (sheet) {
-        Sheet.SOUND -> SoundSheet(vm, p, audio, onPick = if (groupId == null) ({ onChooseAudio(true) }) else null, onDismiss = { sheet = Sheet.NONE })
-        Sheet.TEMPO -> audio?.let { TempoSheet(vm, it.source, it.sourceAt(clockMs), onDismiss = { sheet = Sheet.NONE }) }
+        Sheet.SOUND -> SoundSheet(vm, p, sheetAudio.takeIf { sheetOverlay == null }, sheetOverlay,
+            onPick = if (groupId == null) ({ onChooseAudio(true) }) else null, onDismiss = { sheet = Sheet.NONE })
+        Sheet.TEMPO -> sheetAudio?.let { TempoSheet(vm, it, it.sourceAt(clockMs), onDismiss = { sheet = Sheet.NONE }) }
         Sheet.MONTAGE -> MontageSheet(vm, p, groupId, onDismiss = { sheet = Sheet.NONE })
         Sheet.HISTORY -> HistorySheet(vm, p.id, onDismiss = { sheet = Sheet.NONE })
         Sheet.NONE -> Unit
@@ -222,7 +236,8 @@ private fun Tool(name: String, icon: ImageVector, enabled: Boolean = true, onCli
 /** All the sound there is: the track (picked, replaced, taken off) and the two levels under it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SoundSheet(vm: CameraController, project: Project, audio: ProjectAudioClip?, onPick: (() -> Unit)?, onDismiss: () -> Unit) {
+private fun SoundSheet(vm: CameraController, project: Project, audio: ProjectAudioClip?, overlay: ProjectVideoOverlay?,
+                       onPick: (() -> Unit)?, onDismiss: () -> Unit) {
     val music = audio?.source
     var deleting by remember { mutableStateOf<ProjectAudioClip?>(null) }
     ModalBottomSheet(
@@ -233,7 +248,7 @@ private fun SoundSheet(vm: CameraController, project: Project, audio: ProjectAud
             Text(tr("Звук", "Sound"), style = MaterialTheme.typography.titleMedium)
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    music?.name?.ifEmpty { tr("Трек", "The track") } ?: tr("Трека нет", "No track"),
+                    overlay?.source?.file ?: music?.name?.ifEmpty { tr("Трек", "The track") } ?: tr("Трека нет", "No track"),
                     Modifier.weight(1f).padding(end = 8.dp),
                     style = MaterialTheme.typography.bodyMedium,
                     maxLines = 1,
@@ -246,7 +261,11 @@ private fun SoundSheet(vm: CameraController, project: Project, audio: ProjectAud
                     IconButton({ deleting = audio }) { Icon(Icons.Filled.Close, tr("Убрать трек", "Remove the track")) }
                 }
             }
-            if (audio != null) {
+            if (overlay != null) {
+                Level(tr("Выбранный клип", "Selected clip"), overlay.volume, overlay.id) { level ->
+                    vm.setOverlayAudio(overlay.id, volume = level)
+                }
+            } else if (audio != null) {
                 Level(tr("Выбранный клип", "Selected clip"), audio.volume, audio.id) { level ->
                     vm.updateAudioClip(audio.id, Phrase("Изменена громкость аудиоклипа", "Changed audio clip volume")) {
                         it.copy(volume = level)
@@ -273,7 +292,8 @@ private fun SoundSheet(vm: CameraController, project: Project, audio: ProjectAud
 /** All the rhythm there is: the grid by hand, the tap, the metronome that sounds it, and the drop. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TempoSheet(vm: CameraController, music: ProjectMusic, sourceClockMs: Long, onDismiss: () -> Unit) {
+private fun TempoSheet(vm: CameraController, clip: ProjectAudioClip, sourceClockMs: Long, onDismiss: () -> Unit) {
+    val music = clip.source
     val bpm = remember(music.beats) { MusicGrid.bpm(music.beats) }
     val range = remember(music.beats) { MusicGrid.tempoRange(music.beats) }
     val moving = remember(music.beats) { MusicGrid.isVariable(music.beats) }
@@ -301,7 +321,7 @@ private fun TempoSheet(vm: CameraController, music: ProjectMusic, sourceClockMs:
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            GridRow(vm, music, bpm, moving) {
+            GridRow(vm, clip, bpm, moving) {
                 fixedTempo = sourceClockMs to if (currentBpm > 0.0) "%.1f".format(currentBpm) else ""
             }
             // The analysis says how sure it is; a low certainty is shown where the grid is corrected, not buried in a log.
@@ -341,7 +361,7 @@ private fun TempoSheet(vm: CameraController, music: ProjectMusic, sourceClockMs:
             confirmButton = {
                 TextButton({
                     val wanted = value ?: return@TextButton
-                    vm.editMusicGrid { beats, length -> MusicGrid.constantAt(beats, length, wanted, anchor) }
+                    vm.editMusicGrid(clip.id) { beats, length -> MusicGrid.constantAt(beats, length, wanted, anchor) }
                     fixedTempo = null
                 }, enabled = value != null) { Text(tr("Применить", "Apply")) }
             },
@@ -354,7 +374,8 @@ private fun TempoSheet(vm: CameraController, music: ProjectMusic, sourceClockMs:
  * pace halved or doubled, and the whole grid shifted a few ms. Two rows, the tempo over the shape, so nothing crowds.
  */
 @Composable
-private fun GridRow(vm: CameraController, music: ProjectMusic, bpm: Double, moving: Boolean, onFixedTempo: () -> Unit) {
+private fun GridRow(vm: CameraController, clip: ProjectAudioClip, bpm: Double, moving: Boolean, onFixedTempo: () -> Unit) {
+    val music = clip.source
     // A tempo that moves cannot be nudged as one number — stretching the whole grid about its first beat would only put
     // the error somewhere else. The shift stays (the grid may sit early or late as a whole), the rest is off.
     // Taps: a few quick ones give the beat; two seconds of silence start them over.
@@ -366,26 +387,26 @@ private fun GridRow(vm: CameraController, music: ProjectMusic, bpm: Double, movi
                     val now = System.currentTimeMillis()
                     val next = if (now - (taps.lastOrNull() ?: 0L) > 2_000L) listOf(now) else taps + now
                     taps = next
-                    vm.editMusicGrid { b, len -> MusicGrid.fromTap(b.firstOrNull() ?: 0L, next, len) }
+                    vm.editMusicGrid(clip.id) { b, len -> MusicGrid.fromTap(b.firstOrNull() ?: 0L, next, len) }
                 },
                 enabled = !moving,
             ) { Text(tr("Тап", "Tap")) }
             IconButton(
-                { vm.editMusicGrid { b, len -> MusicGrid.stretched(b, bpm / (bpm - 0.1).coerceAtLeast(0.1), len) } },
+                { vm.editMusicGrid(clip.id) { b, len -> MusicGrid.stretched(b, bpm / (bpm - 0.1).coerceAtLeast(0.1), len) } },
                 enabled = !moving && bpm > 0.2,
             ) { Icon(Icons.Filled.Remove, null) }
             IconButton(
-                { vm.editMusicGrid { b, len -> MusicGrid.stretched(b, bpm / (bpm + 0.1), len) } },
+                { vm.editMusicGrid(clip.id) { b, len -> MusicGrid.stretched(b, bpm / (bpm + 0.1), len) } },
                 enabled = !moving && bpm > 0.0,
             ) { Icon(Icons.Filled.Add, null) }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton({ vm.editMusicGrid { b, len -> MusicGrid.stretched(b, 0.5, len) } }, enabled = !moving) { Text("×2") }
-            TextButton({ vm.editMusicGrid { b, len -> MusicGrid.stretched(b, 2.0, len) } }, enabled = !moving) { Text("÷2") }
-            IconButton({ vm.editMusicGrid { b, _ -> MusicGrid.shifted(b, -5L) } }) {
+            TextButton({ vm.editMusicGrid(clip.id) { b, len -> MusicGrid.stretched(b, 0.5, len) } }, enabled = !moving) { Text("×2") }
+            TextButton({ vm.editMusicGrid(clip.id) { b, len -> MusicGrid.stretched(b, 2.0, len) } }, enabled = !moving) { Text("÷2") }
+            IconButton({ vm.editMusicGrid(clip.id) { b, _ -> MusicGrid.shifted(b, -5L) } }) {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, null)
             }
-            IconButton({ vm.editMusicGrid { b, _ -> MusicGrid.shifted(b, 5L) } }) {
+            IconButton({ vm.editMusicGrid(clip.id) { b, _ -> MusicGrid.shifted(b, 5L) } }) {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null)
             }
         }
@@ -435,7 +456,8 @@ private fun MusicSound(vm: CameraController, project: Project) {
 
 /** One level: its name, a slider over the rest of the row, and its percent. Kept when the finger lets go. */
 @Composable
-internal fun Level(name: String, value: Double, key: String, onPreview: (Double) -> Unit = {}, onSet: (Double) -> Unit) {
+internal fun Level(name: String, value: Double, key: String, onPreview: (Double) -> Unit = {},
+                   enabled: Boolean = true, onSet: (Double) -> Unit) {
     var level by remember(key, value) { mutableStateOf(if (value <= 0.0) 0f else
         ((20 * kotlin.math.log10(value) + 60) / 60).toFloat().coerceIn(0.001f, 1f)) }
     fun gain(position: Float): Double = if (position == 0f) 0.0 else Math.pow(10.0, (position - 1.0) * 3)
@@ -452,6 +474,7 @@ internal fun Level(name: String, value: Double, key: String, onPreview: (Double)
             value = level,
             onValueChange = { level = it; onPreview(gain(it)) },
             onValueChangeFinished = { onSet(gain(level)) },
+            enabled = enabled,
             valueRange = 0f..1f,
             modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
         )

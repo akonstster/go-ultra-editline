@@ -131,8 +131,12 @@ internal class ProjectVoiceover(private val context: Context, private val vm: Ca
     private val meterSamples = ShortArray(1024)
     var gain by mutableStateOf(prefs.getFloat("gain", 1f).toDouble())
         private set
-    var muteMonitor by mutableStateOf(prefs.getBoolean("muteMonitor", true))
+    var monitorLevel by mutableStateOf(prefs.getFloat("monitorLevel",
+        if (prefs.contains("muteMonitor")) {
+            if (prefs.getBoolean("muteMonitor", true)) 0f else 1f
+        } else 0.25f).toDouble())
         private set
+    val playbackGain: Float get() = if (armed || recording) monitorLevel.toFloat() else 1f
     var autoStart by mutableStateOf(prefs.getBoolean("autoStart", true))
         private set
     var inputId by mutableStateOf(prefs.getInt("input", 0))
@@ -224,12 +228,12 @@ internal class ProjectVoiceover(private val context: Context, private val vm: Ca
         meterRoute = null
         runCatching { route?.close() }
     }
-    fun setOptions(gain: Double = this.gain, mute: Boolean = muteMonitor, auto: Boolean = autoStart, input: Int = inputId) {
+    fun setOptions(gain: Double = this.gain, monitor: Double = monitorLevel, auto: Boolean = autoStart, input: Int = inputId) {
         this.gain = gain
-        muteMonitor = mute
+        monitorLevel = monitor
         autoStart = auto
         inputId = input
-        prefs.edit().putFloat("gain", gain.toFloat()).putBoolean("muteMonitor", mute)
+        prefs.edit().putFloat("gain", gain.toFloat()).putFloat("monitorLevel", monitor.toFloat())
             .putBoolean("autoStart", auto).putInt("input", input).apply()
     }
 
@@ -421,7 +425,8 @@ internal fun rememberProjectVoiceover(
 }
 
 @Composable
-internal fun VoiceoverSettings(session: ProjectVoiceover, canStart: Boolean, onRecord: () -> Unit, onDismiss: () -> Unit) {
+internal fun VoiceoverSettings(session: ProjectVoiceover, canStart: Boolean, waitingForPlayback: Boolean,
+                              onRecord: () -> Unit, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var visible by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
@@ -508,9 +513,12 @@ internal fun VoiceoverSettings(session: ProjectVoiceover, canStart: Boolean, onR
                 Checkbox(session.autoStart, { session.setOptions(auto = it) })
                 Text(tr("Автостарт воспроизведения", "Start playback automatically"))
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(session.muteMonitor, { session.setOptions(mute = it) })
-                Text(tr("Выключать звук проекта при записи", "Mute project sound while recording"))
+            Level(tr("Звук проекта при записи", "Project sound while recording"), session.monitorLevel, "voiceover-monitor") {
+                session.setOptions(monitor = it)
+            }
+            if (waitingForPlayback && !locked) {
+                Text(tr("Запустите воспроизведение или включите автостарт.", "Start playback or turn on automatic start."),
+                    style = MaterialTheme.typography.bodySmall)
             }
             Button(onRecord, enabled = canStart || locked, modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
                 Text(if (locked) tr("Стоп", "Stop") else tr("Начать запись", "Start recording"))

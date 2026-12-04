@@ -1,5 +1,6 @@
 package app.goultra.transfer.ui
 
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Row
@@ -7,6 +8,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -21,11 +23,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,7 +47,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
@@ -54,6 +58,10 @@ import app.goultra.transfer.camera.ProjectExport
 import app.goultra.transfer.camera.Highlight
 import app.goultra.transfer.camera.Highlights
 import app.goultra.transfer.camera.Project
+import app.goultra.transfer.camera.ProjectVideoOverlay
+import app.goultra.transfer.camera.VideoLayers
+import app.goultra.transfer.camera.VideoLayout
+import kotlinx.coroutines.launch
 import app.goultra.transfer.camera.AudioLane
 import app.goultra.transfer.camera.MulticamGroup
 import app.goultra.transfer.camera.MulticamCutaway
@@ -68,6 +76,8 @@ import app.goultra.transfer.camera.positionedText
 import app.goultra.transfer.camera.TrackAudio
 
 private data class FramingEdit(val index: Int, val clip: ProjectClip, val draft: ClipFraming = clip.framing)
+private data class LayoutEdit(val index: Int, val clip: ProjectClip, val at: Long, val initial: VideoLayers?,
+                              val section: LongRange? = null, val layout: Boolean = true, val zone: Int = 0)
 
 
 /**
@@ -82,6 +92,10 @@ fun ProjectScreen(vm: CameraController, p: Project) {
     // (resync below). Re-read on opening and after every edit in the film strip ([CameraController.piecesVersion]).
     val loaded by produceState<Map<String, List<Highlight>>>(emptyMap(), p.id, p.clips.map { it.file }.distinct(), vm.piecesVersion) {
         val all = mutableMapOf<String, List<Highlight>>()
+        if (p.usesLocalPieceEdits) {
+            value = emptyMap()
+            return@produceState
+        }
         for (name in p.clips.map { it.file }.distinct()) {
             if (MulticamGroup.isCard(name) || ProjectSolid.colour(name) != null) continue
             val f = vm.projectFile(name) ?: continue
@@ -92,13 +106,23 @@ fun ProjectScreen(vm: CameraController, p: Project) {
         value = all
     }
     val stale = remember(loaded, p.clips) { p.staleClips(loaded).toSet() }
-    val totalMs = p.clips.sumOf { it.durationMs }
+    val totalMs = maxOf(p.clips.sumOf { it.durationMs }, p.overlayEndMs)
 
     // Cards are told apart by their place in [Project.clips], not by equality: the same piece may be in twice.
     var play by remember(p.id) { mutableStateOf<Int?>(null) }
     var playingNow by remember(p.id) { mutableStateOf<Int?>(null) }
-    var pieceToEdit by remember(p.id) { mutableStateOf<Pair<CameraFile, Long>?>(null) }
     val editorOpen = vm.viewing != null || vm.projectExportResult != null
+    var showVariants by remember(p.id) { mutableStateOf(false) }
+    var projectMenu by remember(p.id) { mutableStateOf(false) }
+    var renamingProject by remember(p.id) { mutableStateOf(false) }
+    val videoScope = rememberCoroutineScope()
+    var compositionEdit by remember(p.id) { mutableStateOf<LayoutEdit?>(null) }
+    var videoTools by remember(p.id) { mutableStateOf(false) }
+    var addingOverlayAt by remember(p.id) { mutableStateOf<Long?>(null) }
+    var addingOverlay by remember(p.id) { mutableStateOf(false) }
+    var selectedOverlayId by remember(p.id) { mutableStateOf<String?>(null) }
+    var editingOverlay by remember(p.id) { mutableStateOf<Pair<ProjectVideoOverlay, Long>?>(null) }
+    var deletingOverlay by remember(p.id) { mutableStateOf<ProjectVideoOverlay?>(null) }
 
     var carrying by remember(p.id) { mutableStateOf(false) }
     var saving by remember(p.id) { mutableStateOf(false) }
@@ -134,6 +158,7 @@ fun ProjectScreen(vm: CameraController, p: Project) {
     var speechSelection by remember(p.id, entry?.id, p.clips) { mutableStateOf<CaptionSelection?>(null) }
     var autoCaptionSelection by remember(p.id, entry?.id) { mutableStateOf<CaptionSelection?>(null) }
     var captionDraft by remember(p.id, entry?.id) { mutableStateOf<ProjectTextCue?>(null) }
+    val editingState = rememberSaveableStateHolder()
     var selectedCaption by remember(p.id, entry?.id) { mutableStateOf<String?>(null) }
     val viewAudio = remember(viewProject.audioClips) { AudioLane(viewProject.audioClips) }
     val audioBeats = remember(viewAudio) { viewAudio.marks { it.beats } }
@@ -145,10 +170,12 @@ fun ProjectScreen(vm: CameraController, p: Project) {
     LaunchedEffect(takeNames, vm.conn) { vm.loadMulticamWaves(takeNames) }
     // The film's own clock, told out by the preview and drawn by the timeline; and a jump the timeline asks for.
     var clockMs by remember(p.id) { mutableLongStateOf(0L) }
+    val toolAudio = viewProject.audioClips.firstOrNull { it.id == vm.selectedAudioId }
+        ?: viewAudio.clipAt((clockMs - origin).coerceAtLeast(0L))
     val musicClock = remember(p.id) { MusicClock() }
     var clockPlaying by remember(p.id) { mutableStateOf(false) }
     var seekTo by remember(p.id) { mutableStateOf<Long?>(null) }
-    val hasMedia = p.clips.isNotEmpty() || p.audioClips.isNotEmpty()
+    val hasMedia = p.clips.isNotEmpty() || p.audioClips.isNotEmpty() || p.videoOverlays.isNotEmpty()
     val (voiceover, toggleVoiceover) = rememberProjectVoiceover(vm, p.id, hasMedia && !editingAngles && auditionAngle == null)
     LaunchedEffect(seekTo, auditionAngle) {
         if (seekTo != null || auditionAngle != null) voiceover.finish()
@@ -174,12 +201,16 @@ fun ProjectScreen(vm: CameraController, p: Project) {
         seekTo = if (master != null) clockMs.takeIf(master::contains) ?: master.startMs else clockMs
         vm.editMulticamGroup(id)
     }
+    BackHandler(enabled = p.variantOf != null) { vm.closeProject() }
     BackHandler(enabled = editingAngles) { editAngles(null) }
     // Low-resolution copies are made only while the film stands still: the encoder and the player share the phone's
     // hardware, so encoding during playback is exactly the stutter the copies are meant to remove.
-    val rendered = remember(viewProject.clips, viewProject.multicamGroups, viewProject.audioClips) { viewProject.renderedClips() }
-    val firstVideo = remember(p.clips, p.multicamGroups, p.audioClips) {
-        p.renderedClips().firstOrNull { it.role != ProjectClip.Role.STILL }?.file
+    val rendered = remember(viewProject.clips, viewProject.multicamGroups, viewProject.audioClips, viewProject.videoOverlays) { viewProject.renderedClips() }
+    val overlayAudio by remember(viewProject.videoOverlays, rendered) {
+        derivedStateOf { vm.overlayAudioSources(viewProject, rendered) }
+    }
+    val firstVideo = remember(p.clips, p.multicamGroups, p.audioClips, p.videoOverlays) {
+        p.renderedClips().firstOrNull { it.role != ProjectClip.Role.STILL }?.file ?: p.videoOverlays.firstOrNull()?.source?.file
     }
     val formatSource = if (p.frame.hasSource) null else firstVideo?.let(vm::previewFile)
     LaunchedEffect(p.id, formatSource, p.frame.hasSource) {
@@ -192,9 +223,10 @@ fun ProjectScreen(vm: CameraController, p: Project) {
         auditionAngle?.let { viewProject.renderedClips(it) } ?: rendered
     }
     val previewLooks = if (AppPrefs.projectPreviewColour) vm.lookKeys else emptyMap()
-    LaunchedEffect(p.id, clockPlaying, editorOpen, configuringMulticam, addingMedia, cutawayAt, previewClips, origin, vm.conn, previewLooks) {
-        vm.prepareProjectProxies(viewProject.copy(clips = previewClips), (clockMs - origin).coerceAtLeast(0L),
-            paused = !clockPlaying && !editorOpen && !configuringMulticam && !addingMedia && cutawayAt == null)
+    val videoDialog = compositionEdit != null || videoTools || addingOverlayAt != null || addingOverlay || editingOverlay != null
+    LaunchedEffect(p.id, clockPlaying, editorOpen, configuringMulticam, addingMedia, cutawayAt, previewClips, origin, vm.conn, previewLooks, frame, p.backgroundColour, videoDialog) {
+        vm.prepareProjectProxies(viewProject.copy(clips = previewClips, frame = frame), (clockMs - origin).coerceAtLeast(0L),
+            paused = !clockPlaying && !editorOpen && !configuringMulticam && !addingMedia && cutawayAt == null && !videoDialog)
     }
     DisposableEffect(p.id) {
         onDispose { vm.stopProjectProxies() }
@@ -202,6 +234,7 @@ fun ProjectScreen(vm: CameraController, p: Project) {
 
     Column(
         Modifier.fillMaxSize()
+            .then(if (captionDraft != null) Modifier.imePadding() else Modifier)
             .onGloballyPositioned { screenOrigin = it.positionInRoot() }
             .pointerInput(p.id) {
                 awaitEachGesture {
@@ -229,6 +262,7 @@ fun ProjectScreen(vm: CameraController, p: Project) {
                 Text(
                     if (editingAngles) (entry?.name?.takeIf { it.isNotBlank() } ?: tr("Мультикам", "Multicam")) + " · " +
                         formatDuration((viewProject.audioEndMs / 1000L).toInt())
+                    else if (p.variantOf != null) vm.projectRoot(p).name
                     else tr("%s кусков", "%s clips").format(p.clips.size) + " · " +
                         tr("Всего %s", "%s total").format(formatDuration((totalMs / 1000).toInt())),
                     style = MaterialTheme.typography.bodySmall,
@@ -238,10 +272,15 @@ fun ProjectScreen(vm: CameraController, p: Project) {
             IconButton({ vm.showProjectFiles(p) }) {
                 Icon(Icons.Filled.FolderOpen, tr("Файлы проекта", "Project files"))
             }
-            IconButton({ projectSettings = true }) {
-                Icon(Icons.Filled.Settings, tr("Настройки проекта", "Project settings"))
+            Box {
+                IconButton({ projectMenu = true }) {
+                    Icon(Icons.Filled.Edit, tr("Редактировать проект", "Edit project"))
+                }
+                ProjectEditMenu(projectMenu, onClose = { projectMenu = false },
+                    onRename = { renamingProject = true }, onSettings = { projectSettings = true },
+                    onVariants = if (!editingAngles && vm.export == null) ({ showVariants = true }) else null)
             }
-            if (p.clips.isNotEmpty() || p.audioEndMs > 0L) {
+            if (hasMedia) {
                 // The progress itself, not the jobs: a job is still active while its last state is set, and the
                 // button read that way stayed off for good after a failed save.
                 IconButton({ saving = true }, enabled = vm.download == null && vm.export == null) {
@@ -249,6 +288,117 @@ fun ProjectScreen(vm: CameraController, p: Project) {
                 }
             }
         }
+        if (showVariants) ProjectVariantsDialog(vm, p) { showVariants = false }
+        if (addingOverlay) LinearProgressIndicator(Modifier.fillMaxWidth())
+        compositionEdit?.let { edit ->
+            VideoLayersEditor(vm, p, edit.clip, edit.at, frame, edit.initial, edit.layout, layoutOrigin = edit.section?.first,
+                initialZone = edit.zone, onSave = {
+                vm.setVideoLayers(edit.index, edit.clip, it, edit.section)
+                compositionEdit = null
+            }, onClose = { compositionEdit = null })
+        }
+        if (videoTools) {
+            val starts = remember(p.clips) { startsOf(p.clips) }
+            val index = if (editingAngles) p.clips.indexOfFirst { it.file == entry?.file } else starts.indexOfLast { it <= clockMs }
+            val clip = p.clips.getOrNull(index)?.takeIf { editingAngles || clockMs < starts[index] + it.durationMs }
+            val group = clip?.let { p.groupForCard(it.file) }
+            val master = group?.let(p::masterFor)
+            val offset = if (clip == null) 0L else (clockMs - if (editingAngles) origin else starts[index])
+                .coerceIn(0L, (clip.durationMs - 1).coerceAtLeast(0))
+            val at = master?.let { it.fromMs + offset }
+            val currentSection = clip?.videoLayoutSections?.lastOrNull { at != null && at >= it.fromMs && at < it.untilMs }
+            val shot = if (group != null && master != null && at != null) {
+                group.montage.shots(master.fromMs, master.sourceEndMs).firstOrNull { at in it.start until it.end }
+            } else null
+            val overlay = p.videoOverlays.firstOrNull { it.id == selectedOverlayId }.takeUnless { editingAngles }
+            PickerSheet(onDismiss = { videoTools = false }) {
+                Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
+                    Text(tr("Видео", "Video"), style = MaterialTheme.typography.titleLarge)
+                    if (!editingAngles) TextButton({ addingOverlayAt = clockMs; videoTools = false }) {
+                        Text(tr("Добавить наложение", "Add overlay"))
+                    }
+                    if (overlay != null) {
+                        TextButton({ editingOverlay = overlay to clockMs; videoTools = false }) { Text(tr("Править наложение", "Edit overlay")) }
+                        TextButton({ deletingOverlay = overlay; videoTools = false }) { Text(tr("Удалить наложение", "Delete overlay")) }
+                    }
+                    if (clip != null && group == null) {
+                        TextButton({
+                            compositionEdit = LayoutEdit(index, clip, offset, clip.videoLayers?.takeIf { it.layout != null })
+                            videoTools = false
+                        }) { Text(if (clip.videoLayers?.layout != null) tr("Править раскладку", "Edit layout")
+                            else tr("Разделить кадр", "Split screen")) }
+                        if (clip.videoLayers?.layout == null && clip.videoLayers != null) TextButton({
+                            compositionEdit = LayoutEdit(index, clip, offset, clip.videoLayers, layout = false)
+                            videoTools = false
+                        }) { Text(tr("Править наложение клипа", "Edit clip overlay")) }
+                    }
+                    if (clip != null && group != null) {
+                        val section = currentSection?.let { it.fromMs until it.untilMs } ?: shot?.let { it.start until it.end }
+                        TextButton({
+                            if (section != null) {
+                                compositionEdit = LayoutEdit(index, clip, offset, currentSection?.layers, section)
+                                videoTools = false
+                            }
+                        }, enabled = section != null) { Text(tr("Разделить текущий план", "Split current shot")) }
+                        TextButton({
+                            compositionEdit = LayoutEdit(index, clip, offset, clip.videoLayers?.takeIf { it.layout != null })
+                            videoTools = false
+                        }) { Text(tr("Разделить весь мультикам", "Split entire multicam")) }
+                        if (clip.videoLayers?.layout == null && clip.videoLayers != null) TextButton({
+                            compositionEdit = LayoutEdit(index, clip, offset, clip.videoLayers, layout = false)
+                            videoTools = false
+                        }) { Text(tr("Править наложение клипа", "Edit clip overlay")) }
+                    }
+                }
+            }
+        }
+        addingOverlayAt?.let { at ->
+            LayerSourcePicker(vm, emptyList(), onClose = { addingOverlayAt = null }) { name, _ ->
+                addingOverlayAt = null
+                val file = vm.previewFile(name)
+                if (file != null) {
+                    addingOverlay = true
+                    videoScope.launch {
+                        try {
+                            val overlay = vm.addVideoOverlay(p.id, file, at)
+                            if (overlay != null) {
+                                selectedOverlayId = overlay.id
+                                seekTo = overlay.startMs
+                                editingOverlay = overlay to overlay.startMs
+                            } else vm.message = tr("Предпросмотр недоступен", "Preview unavailable")
+                        } finally {
+                            addingOverlay = false
+                        }
+                    }
+                } else vm.message = tr("Предпросмотр недоступен", "Preview unavailable")
+            }
+        }
+        editingOverlay?.let { (overlay, clock) ->
+            val currentOverlay = p.videoOverlays.firstOrNull { it.id == overlay.id } ?: return@let
+            val at = clock.coerceIn(currentOverlay.startMs, currentOverlay.endMs - 1)
+            val base = remember(p.clips, p.multicamGroups, p.audioClips) { p.copy(videoOverlays = emptyList()).renderedClips() }
+            val starts = remember(base) { startsOf(base) }
+            val index = starts.indexOfLast { it <= at }
+            val clip = base.getOrNull(index)?.takeIf { at < starts[index] + it.durationMs }
+            val backdrop = clip ?: ProjectClip(app.goultra.transfer.camera.Multicam.GAP_FILE, 0, 1, role = ProjectClip.Role.STILL)
+            VideoLayersEditor(vm, p, backdrop, if (clip == null) 0 else at - starts[index], frame,
+                currentOverlay.layers, layoutEditor = false, overlayOffset = at - currentOverlay.startMs,
+                overlayMuted = currentOverlay.muted, onToggleOverlaySound = { vm.setOverlayAudio(currentOverlay.id, toggle = true) },
+                onSave = { layers ->
+                    if (layers != null) vm.saveVideoOverlay(currentOverlay, currentOverlay.copy(layers = layers))
+                    editingOverlay = null
+                }, onClose = { editingOverlay = null })
+        }
+        deletingOverlay?.let { overlay ->
+            AlertDialog(onDismissRequest = { deletingOverlay = null },
+                title = { Text(tr("Удалить наложение?", "Delete overlay?")) }, text = { Text(overlay.source.file) },
+                confirmButton = { TextButton({ vm.saveVideoOverlay(overlay, null); selectedOverlayId = null; deletingOverlay = null }) {
+                    Text(tr("Удалить", "Delete"))
+                } },
+                dismissButton = { TextButton({ deletingOverlay = null }) { Text(tr("Отмена", "Cancel")) } })
+        }
+        if (renamingProject) NameDialog(tr("Переименовать", "Rename"), tr("Готово", "Done"), p.name,
+            onDismiss = { renamingProject = false }, onDone = { vm.renameProject(p, it); renamingProject = false })
         val syncingMulticam = vm.multicamProgress?.takeIf { it.projectId == p.id }
         syncingMulticam?.let { MulticamProgress(it) }
         for (analysis in vm.musicReanalyses(p.id)) {
@@ -319,7 +469,17 @@ fun ProjectScreen(vm: CameraController, p: Project) {
             }
             val cardStarts = remember(p.clips) { startsOf(p.clips) }
             val renderedStarts = remember(rendered) { startsOf(rendered) }
-            val cardIndex = cardStarts.indexOfLast { it <= clockMs }
+            val cardIndex = if (editingAngles) p.clips.indexOfFirst { it.file == entry?.file }
+                else cardStarts.indexOfLast { it <= clockMs }
+            val layoutEdit = p.clips.getOrNull(cardIndex)?.let { card ->
+                val offset = clockMs - if (editingAngles) origin else cardStarts[cardIndex]
+                if (offset !in 0L until card.durationMs || audition != null) return@let null
+                val sourceAt = p.groupForCard(card.file)?.let(p::masterFor)?.let { it.fromMs + offset }
+                val section = sourceAt?.let { at -> card.videoLayoutSections.lastOrNull { at in it.fromMs until it.untilMs } }
+                val style = section?.layers ?: card.videoLayers
+                if (style?.layout == null || style.layout == VideoLayout.FULL) null
+                else LayoutEdit(cardIndex, card, offset, style, section?.let { it.fromMs until it.untilMs })
+            }
             val frameable = p.clips.getOrNull(cardIndex)?.takeIf {
                 !editingAngles && ProjectSolid.colour(it.file) == null &&
                     clockMs < cardStarts[cardIndex] + it.durationMs
@@ -337,6 +497,11 @@ fun ProjectScreen(vm: CameraController, p: Project) {
                         seekTo = clockMs
                         framingEdit = FramingEdit(cardIndex, clip)
                     } },
+                    onOpenLayout = layoutEdit?.let { edit -> {
+                        framingEdit = null
+                        selectedCaption = null
+                        compositionEdit = edit
+                    } },
                     voiceover = voiceover,
                     onPlayed = { play = null },
                     onPlaying = { index ->
@@ -352,15 +517,15 @@ fun ProjectScreen(vm: CameraController, p: Project) {
                     clickVolume = p.clickVolume,
                     videoVolume = if (audition == null) p.videoVolume else 1.0,
                     musicVolume = p.musicVolume,
+                    overlayAudio = if (audition == null) overlayAudio else VideoOverlayAudioSources(),
                     heard = musicClock,
                     captions = captions,
                     captionDraft = captionDraft,
-                    onMoveCaption = { dx, dy ->
-                        captionDraft?.let { cue ->
-                            captionDraft = cue.copy(style = cue.style.copy(x = (cue.style.x + dx).coerceIn(0f, 1f),
-                                y = (cue.style.y + dy).coerceIn(0f, 1f)))
-                        }
+                    onMoveCaption = { cue ->
+                        vm.saveCaption(cue.copy(edited = true))
+                        selectedCaption = cue.id
                     },
+                    onMoveCaptionDraft = { captionDraft = it },
                     onClock = { ms, plays ->
                         clockMs = origin + ms
                         clockPlaying = plays
@@ -368,16 +533,9 @@ fun ProjectScreen(vm: CameraController, p: Project) {
                     seek = localSeek,
                     onSeeked = { seekTo = null },
                     onScrub = { ms -> voiceover.finish(); selectAt(origin + ms) },
-                    editorOpen = editorOpen || framingEdit != null || choosingAudio || configuringMulticam || addingMedia || cutawayAt != null ||
+                    editorOpen = editorOpen || showVariants || videoDialog || framingEdit != null || choosingAudio || configuringMulticam || addingMedia || cutawayAt != null ||
                         syncingMulticam != null || captionDraft != null || autoCaptions,
-                    keepProjectTime = p.multicamGroups.isNotEmpty(),
-                    openEditor = pieceToEdit?.let { (file, fromMs) ->
-                        {
-                            play = null
-                            pieceToEdit = null
-                            vm.viewProjectPiece(file, fromMs)
-                        }
-                    },
+                    keepProjectTime = p.multicamGroups.isNotEmpty() || viewProject.videoOverlays.isNotEmpty(),
                 )
             }
             framingEdit?.let { editing ->
@@ -385,7 +543,7 @@ fun ProjectScreen(vm: CameraController, p: Project) {
                     save = { vm.setClipFraming(editing.index, editing.clip, editing.draft); framingEdit = null },
                     close = { framingEdit = null })
             }
-            if (p.clips.isEmpty() && p.audioClips.isEmpty()) {
+            if (!hasMedia) {
                 Column(Modifier.padding(24.dp)) {
                     Text(tr("Выделите записи в «Файлах» и нажмите «В проект». Для нескольких ракурсов откройте «Мультикам» и выберите записи.",
                         "Select recordings in Files and tap Add to project. For multiple angles, open Multicam and choose your recordings."))
@@ -395,27 +553,31 @@ fun ProjectScreen(vm: CameraController, p: Project) {
                     }
                 }
             }
-            if (!editingAngles) {
+            if (!editingAngles && captionDraft == null) editingState.SaveableStateProvider("strip:${p.id}") {
                 ProjectStrip(
                     vm, p, stale, playingNow, onPlay = {
                         framingEdit = null
                         auditionAngle = null
+                        selectedOverlayId = null
                         speechSelection = captionVideoSelection(p, it)
                         val target = speechSelection as? CaptionSelection.Source
                         target?.id?.removePrefix("audio:")?.let(vm::selectAudioClip)
                         play = renderedStarts.indexOf(cardStarts[it]).takeIf { index -> index >= 0 }
                     }, onCarrying = { carrying = it }, onEditMulticam = ::editAngles,
-                    onEdit = { file, clip ->
+                    onEdit = { clip ->
                         if (ProjectSolid.colour(clip.file) != null) {
                             solidToEdit = clip
                             editingSolid = true
-                        } else pieceToEdit = file to clip.fromMs
+                        } else if (vm.viewProjectPiece(clip)) {
+                            play = null
+                            voiceover.finish()
+                        }
                     },
                     onAddFiles = { addingMedia = true },
                 )
                 // The same pieces in time: as wide as they last, the track under them, one line for the clock.
             }
-            if (hasMedia) {
+            if (hasMedia && captionDraft == null) {
                 val group = entry?.montage
                 if (editingAngles && group != null && master != null) {
                     MulticamControls(vm, group, master, localClock, clockPlaying, editingAngles, audition,
@@ -424,7 +586,7 @@ fun ProjectScreen(vm: CameraController, p: Project) {
                         onResult = { auditionAngle = null }, onSeek = { seekTo = origin + it },
                         onExpand = { editAngles(null) }, movingCut = movingCut, onMovingCut = { movingCut = it })
                 }
-                key(entry?.id) {
+                editingState.SaveableStateProvider("timeline:${p.id}:${entry?.id}") {
                     val timelineScroll = rememberScrollState()
                     Column(Modifier.weight(1f).fillMaxWidth()
                         .onGloballyPositioned { timelineBounds = it.boundsInRoot() }
@@ -459,9 +621,25 @@ fun ProjectScreen(vm: CameraController, p: Project) {
                         onSeek = { ms, clip ->
                             framingEdit = null
                             selectedCaption = null
+                            selectedOverlayId = null
                             selectAt(origin + ms, clip)
                             if (clip != null) speechSelection = CaptionSelection.Source("audio:$clip")
                             seekTo = origin + ms
+                        },
+                        selectedOverlay = selectedOverlayId,
+                        onOverlaySelected = { overlay, at ->
+                            selectedOverlayId = overlay.id
+                            selectedCaption = null
+                            seekTo = at
+                        },
+                        onOverlayEdited = { overlay -> editingOverlay = overlay to (seekTo ?: clockMs) },
+                        onSplitSourceEdited = { source, at ->
+                            selectedCaption = null
+                            selectedOverlayId = null
+                            framingEdit = null
+                            seekTo = at
+                            compositionEdit = LayoutEdit(source.index, source.parent, at - source.startMs,
+                                source.parent.videoLayers, zone = source.zone)
                         },
                         onCaptionVideoSelected = { index ->
                             speechSelection = if (editingAngles) master?.let { CaptionSelection.Source("audio:${it.id}") }
@@ -496,32 +674,31 @@ fun ProjectScreen(vm: CameraController, p: Project) {
             val styleCount = 1 + p.textCues.count {
                 it.id != editingText.id && it.kind == editingText.kind && it.inCaptionScope(entry?.id)
             }
-            CaptionEditor(editingText, { captionDraft = it }, styleCount, onSave = { all ->
+            CaptionEditor(editingText, { captionDraft = it }, styleCount, onSave = { all, height ->
                 val old = p.textCues.firstOrNull { it.id == editingText.id }
                 vm.saveCaption(editingText.copy(text = editingText.text.trim(),
                     edited = editingText.edited || old?.text != editingText.text || !all && old?.style != editingText.style),
-                    all, entry?.id)
+                    all, entry?.id, applyHeightToSubtitles = height)
                 selectedCaption = editingText.id
                 captionDraft = null
             }, onDelete = if (p.textCues.any { it.id == editingText.id }) ({
                 vm.deleteCaption(editingText.id)
                 captionDraft = null
                 selectedCaption = null
-            }) else null, onClose = { captionDraft = null })
-        } else ProjectMusicLane(vm, viewProject, (clockMs - origin).coerceAtLeast(0L), choosingAudio,
+            }) else null, onClose = { captionDraft = null }, modifier = Modifier.weight(1.25f))
+        } else ProjectMusicLane(vm, viewProject, toolAudio, (clockMs - origin).coerceAtLeast(0L), choosingAudio,
+            selectedOverlayId = selectedOverlayId.takeUnless { editingAngles },
             groupId = entry?.id, onChooseAudio = { choosingAudio = it },
             onVoiceover = { voiceSettings = true },
             onOpenCaptions = { captionTools = true },
+            onOpenVideo = { videoTools = true },
             onOpenMulticam = {
                 if (entry == null) managingGroups = true
                 else { pickerGroup = entry.id; configuringMulticam = true }
             },
             onOpenDrops = {
-                val localAt = (clockMs - origin).coerceAtLeast(0L)
-                val active = vm.activeAudioClip(viewProject)
-                val clip = active?.takeIf { it.contains(localAt) } ?: viewAudio.clipAt(localAt) ?: active
                 dropSelection.value = null
-                dropEditorClipId.value = clip?.id
+                dropEditorClipId.value = toolAudio?.id
             },
         )
         if (captionTools) {
@@ -534,7 +711,7 @@ fun ProjectScreen(vm: CameraController, p: Project) {
             }
             fun addText(kind: TextCueKind) {
                 captionTools = false
-                val length = maxOf(viewProject.audioEndMs, viewProject.clips.sumOf { it.durationMs })
+                val length = maxOf(viewProject.audioEndMs, viewProject.overlayEndMs, viewProject.clips.sumOf { it.durationMs })
                 if (length > 0) {
                     val start = (clockMs - origin).coerceIn(0L, (length - 100L).coerceAtLeast(0L))
                     val style = if (kind == TextCueKind.TITLE) TitlePreset.OPENING.style else AppPrefs.captionPreset.style
@@ -544,6 +721,7 @@ fun ProjectScreen(vm: CameraController, p: Project) {
             }
             CaptionTools(onAdd = { addText(TextCueKind.CAPTION) }, onAddTitle = { addText(TextCueKind.TITLE) },
                 onAutomatic = { captionTools = false; autoCaptionSelection = null; autoCaptions = true },
+                selectedKind = selected?.cue?.kind, inGroup = entry != null,
                 onSelected = speech?.let { target ->
                     { captionTools = false; autoCaptionSelection = target; autoCaptions = true }
                 }, onEdit = selected?.let { item ->
@@ -583,6 +761,7 @@ fun ProjectScreen(vm: CameraController, p: Project) {
         }
         if (voiceSettings) VoiceoverSettings(
             voiceover, canStart = hasMedia && !editingAngles && (clockPlaying || voiceover.autoStart) && auditionAngle == null,
+            waitingForPlayback = hasMedia && !clockPlaying && !voiceover.autoStart,
             onRecord = { voiceSettings = false; toggleVoiceover() },
             onDismiss = { voiceSettings = false },
         )
@@ -610,7 +789,8 @@ private fun SaveProjectDialog(vm: CameraController, p: Project, onDismiss: () ->
     val hasText = hasTitles || subtitles && hasSubtitles
     val customBackground = p.backgroundColour != 0xff000000.toInt()
     val solids = p.clips.any { ProjectSolid.colour(it.file) != null }
-    val rendered = remember(p.clips, p.multicamGroups, p.audioClips) { p.renderedClips() }
+    val rendered = remember(p.clips, p.multicamGroups, p.audioClips, p.videoOverlays) { p.renderedClips() }
+    val hasLayers = rendered.any { it.hasCompositing }
     val hasBackgroundTail = p.audioEndMs > rendered.sumOf { it.durationMs }
     val framing = ProjectExport.requiresFraming(p.frame, rendered)
     val canCopy = !hasText && !hasMulticam && !customBackground &&
@@ -639,6 +819,8 @@ private fun SaveProjectDialog(vm: CameraController, p: Project, onDismiss: () ->
                                 "Multicam edits are exported in Precise mode.",
                             )
                             else if (hasText) tr("Текст на видео экспортируется в режиме «Точно».", "On-screen text is exported in Precise mode.")
+                            else if (hasLayers) tr("Наложения и раскладки требуют режима «Точно».", "Video layers require Precise export.")
+                            else if (rendered.isEmpty()) tr("Для быстрого экспорта нужен видеоклип.", "Fast export requires a video clip.")
                             else if (solids || customBackground || hasBackgroundTail) tr("Фон и однотонные клипы экспортируются в режиме «Точно».",
                                 "Background and solid clips are exported in Precise mode.")
                             else if (framing) tr("Кадрирование и формат проекта требуют режима «Точно».", "Framing requires Precise export.")

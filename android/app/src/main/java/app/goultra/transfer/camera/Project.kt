@@ -28,7 +28,17 @@ data class ProjectClip(
     val muteSource: Boolean = false,
     val captionId: String? = null,
     val framing: ClipFraming = ClipFraming(),
+    val videoLayers: VideoLayers? = null,
+    val overlayStack: List<VideoLayers> = emptyList(),
+    val videoLayoutSections: List<VideoLayoutSection> = emptyList(),
 ) {
+    val hasCompositing: Boolean get() = videoLayers != null || overlayStack.isNotEmpty()
+    internal val sourceSoundGain: Double get() {
+        if (muteSource) return 0.0
+        val layout = videoLayers?.takeIf { it.layout != null && it.layout != VideoLayout.FULL } ?: return 1.0
+        return if (layout.baseMuted == true) 0.0 else layout.baseVolume
+    }
+    fun compositingLayers(): List<VideoLayers> = listOfNotNull(videoLayers) + overlayStack
     /** A marked short piece (the camera's marks or the user's edit), a piece of a long take, or a still. */
     enum class Role { TAKE, INSERT, STILL }
 
@@ -44,6 +54,10 @@ data class ProjectClip(
         energy?.let { put("energy", it) }
         captionId?.let { put("captionId", it) }
         if (framing != ClipFraming()) put("framing", framing.toJson())
+        videoLayers?.let { put("videoLayers", it.toJson()) }
+        if (videoLayoutSections.isNotEmpty()) put("videoLayoutSections", JSONArray().apply {
+            videoLayoutSections.forEach { put(it.toJson()) }
+        })
     }
 
     companion object {
@@ -63,6 +77,10 @@ data class ProjectClip(
                 energy = if (o.has("energy")) o.optDouble("energy").takeIf { !it.isNaN() } else null,
                 captionId = o.optString("captionId").takeIf { it.isNotBlank() },
                 framing = ClipFraming.decode(o.optJSONObject("framing")),
+                videoLayers = o.optJSONObject("videoLayers")?.let(VideoLayers::from),
+                videoLayoutSections = o.optJSONArray("videoLayoutSections")?.let { parts ->
+                    (0 until parts.length()).mapNotNull { parts.optJSONObject(it)?.let(VideoLayoutSection::from) }
+                }.orEmpty(),
             )
         }
     }
@@ -295,26 +313,56 @@ data class Project(
     val textCues: List<ProjectTextCue> = emptyList(),
     val backgroundColour: Int = 0xff000000.toInt(),
     val frame: ProjectFrame = ProjectFrame(),
+    val independentClips: Boolean = false,
+    val variantOf: String? = null,
+    val videoOverlays: List<ProjectVideoOverlay> = emptyList(),
 ) {
+    val usesLocalPieceEdits: Boolean get() = independentClips || variantOf != null
     val audioEndMs: Long get() = audioClips.maxOfOrNull { it.endMs } ?: 0L
+    val overlayEndMs: Long get() = videoOverlays.maxOfOrNull { it.endMs } ?: 0L
 
     fun group(id: String?): MulticamGroup? = multicamGroups.firstOrNull { it.id == id }
     fun groupForCard(file: String): MulticamGroup? = multicamGroups.firstOrNull { it.file == file }
     fun masterFor(group: MulticamGroup): ProjectAudioClip? = audioClips.firstOrNull { it.id == group.masterId }
 
-    fun renderedClips(audition: String? = null): List<ProjectClip> = clips.flatMap { card ->
-        val group = groupForCard(card.file) ?: return@flatMap listOf(card)
-        val master = masterFor(group) ?: return@flatMap listOf(card)
-        if (audition == null) group.montage.clips(fromMs = master.fromMs, untilMs = master.sourceEndMs)
-            .map { it.copy(muteSource = true, framing = card.framing) }
-        else group.montage.audition(audition, master.fromMs, master.sourceEndMs).map { it.copy(framing = card.framing) }
+    fun renderedClips(audition: String? = null): List<ProjectClip> {
+        val base = clips.flatMap { renderCardFor(it, audition) }.flatMap(::splitAtLayerEdges)
+        return if (audition == null) composeVideoOverlays(base, videoOverlays) else base
+    }
+
+    private fun renderCardFor(card: ProjectClip, audition: String?): List<ProjectClip> {
+        val group = groupForCard(card.file) ?: return listOf(
+            if (card.videoLayers?.layout == VideoLayout.FULL) card.copy(videoLayers = null) else card,
+        )
+        val master = masterFor(group) ?: return listOf(card)
+        return if (audition == null) {
+            var start = master.fromMs
+            val sections = card.videoLayoutSections
+            val layers = listOfNotNull(card.videoLayers) + sections.map { it.layers }
+            val angles = layers.any { style -> style.visibleLayers().any { it.camera != null } }
+            group.montage.clips(fromMs = master.fromMs, untilMs = master.sourceEndMs, preserveBoundaries = angles).flatMap { shot ->
+                val origin = start
+                start += shot.durationMs
+                val edges = (listOf(origin, start) + sections.flatMap { listOf(it.fromMs, it.untilMs) }
+                    .filter { it > origin && it < start }).distinct().sorted()
+                edges.zipWithNext().map { (from, until) ->
+                    val section = sections.lastOrNull { it.fromMs <= from && from < it.untilMs }
+                    val styleStart = section?.fromMs ?: master.fromMs
+                    // FULL can override a group layout on this section. The ordinary crop applies to the result.
+                    val style = (section?.layers ?: card.videoLayers)?.takeUnless { it.layout == VideoLayout.FULL }
+                    val input = if (shot.role == ProjectClip.Role.STILL) 0L else shot.fromMs + from - origin
+                    shot.copy(muteSource = true, fromMs = input, toMs = input + until - from, framing = card.framing,
+                        videoLayers = style?.forMulticam(group.montage, styleStart, from - styleStart))
+                }
+            }
+        } else group.montage.audition(audition, master.fromMs, master.sourceEndMs).map { it.copy(framing = card.framing) }
     }
 
     internal fun multicamEditingView(id: String): Project? {
         val group = group(id) ?: return null
         val master = masterFor(group) ?: return null
         val card = clips.firstOrNull { it.file == group.file } ?: return null
-        return copy(clips = listOf(card), audioClips = listOf(master.copy(startMs = 0L)), multicamGroups = listOf(group),
+        return copy(clips = listOf(card), audioClips = listOf(master.copy(startMs = 0L)), multicamGroups = listOf(group), videoOverlays = emptyList(),
             scenario = group.scenario, dynamics = group.dynamics, customMontage = group.customMontage, previous = null)
     }
 
@@ -446,10 +494,11 @@ data class Project(
                 .filterNot { piece -> next.hidden.any { it.file == name && it.fromMs == piece.startMs && it.toMs == (piece.endMs ?: piece.startMs) } }
                 .map { piece ->
                     val end = piece.endMs ?: piece.startMs
-                    val prior = mine.filter { it.captionId != null && it.fromMs < end && it.toMs > piece.startMs }
+                    val prior = mine.filter { (it.captionId != null || it.videoLayers != null) && it.fromMs < end && it.toMs > piece.startMs }
                         .maxByOrNull { minOf(it.toMs, end) - maxOf(it.fromMs, piece.startMs) }
                     ProjectClip(name, piece.startMs, end, auto = mine.first().auto, role = mine.first().role,
-                        captionId = prior?.captionId, framing = prior?.framing ?: ClipFraming())
+                        captionId = prior?.captionId, framing = prior?.framing ?: ClipFraming(),
+                        videoLayers = prior?.videoLayers?.shifted(piece.startMs - prior.fromMs))
                 }
             if (mine == wanted) continue
             val at = next.clips.indexOfFirst { it.file == name }
@@ -507,8 +556,11 @@ data class Project(
             put("clips", JSONArray().apply { p.clips.forEach { put(it.toJson()) } })
             put("audioClips", JSONArray().apply { p.audioClips.forEach { put(it.toJson()) } })
             if (p.textCues.isNotEmpty()) put("text", JSONArray().apply { p.textCues.forEach { put(it.toJson()) } })
+            if (p.videoOverlays.isNotEmpty()) put("videoOverlays", JSONArray().apply { p.videoOverlays.forEach { put(it.toJson()) } })
             if (p.backgroundColour != 0xff000000.toInt()) put("backgroundColour", p.backgroundColour)
             if (p.frame != ProjectFrame()) put("frame", p.frame.toJson())
+            if (p.independentClips) put("independentClips", true)
+            p.variantOf?.let { put("variantOf", it) }
             // The mix is the project's own, so it is written whether a track is picked or not.
             put("musicLevel", p.musicVolume)
             put("videoLevel", p.videoVolume)
@@ -540,6 +592,12 @@ data class Project(
                 }.orEmpty(),
                 backgroundColour = o.optInt("backgroundColour", 0xff000000.toInt()) or 0xff000000.toInt(),
                 frame = ProjectFrame.decode(o.optJSONObject("frame")),
+                independentClips = o.optBoolean("independentClips"),
+                variantOf = o.optString("variantOf").takeIf { it.isNotBlank() && it != id },
+                videoOverlays = o.optJSONArray("videoOverlays")?.let { values ->
+                    (0 until values.length()).mapNotNull { values.optJSONObject(it)?.let(ProjectVideoOverlay::from) }
+                        .distinctBy { it.id }
+                }.orEmpty(),
                 previous = o.optJSONArray("previous")?.let(::clipsOf),
                 hidden = clipsOf(o.optJSONArray("hidden")),
                 musicVolume = levelOf(o, "musicLevel") ?: 1.0,

@@ -30,6 +30,19 @@ class Projects(private val dir: File) {
         return project
     }
 
+    fun createVariant(root: Project, source: Project, name: String, createdMs: Long = System.currentTimeMillis()): Project {
+        require(root.id == source.id || source.variantOf == root.id)
+        val variant = source.copy(
+            id = "$createdMs-${java.util.UUID.randomUUID()}",
+            name = name,
+            createdMs = createdMs,
+            independentClips = false,
+            variantOf = root.id,
+        )
+        save(variant)
+        return variant
+    }
+
     fun save(p: Project) {
         // Write beside and move over: a crash mid-save must not leave a half-written project behind, and the move is
         // atomic where the file system allows it (deleting the old one first left a window with no project at all).

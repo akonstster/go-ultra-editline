@@ -5,6 +5,9 @@ import app.goultra.transfer.camera.Multicam
 import app.goultra.transfer.camera.ProjectAudioClip
 import app.goultra.transfer.camera.ProjectClip
 import app.goultra.transfer.camera.ProjectMusic
+import app.goultra.transfer.camera.ProjectVideoOverlay
+import app.goultra.transfer.camera.VideoLayer
+import app.goultra.transfer.camera.VideoLayers
 import app.goultra.transfer.camera.audioRenderClips
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -208,6 +211,20 @@ class TimelineGeometryTest {
         assertEquals(1_920.0, scroll.toDouble(), 0.01)
         val x = g.rawX(original.projectAt(original.source.lengthMs), scroll)
         assertEquals(original.projectAt(original.source.lengthMs), g.rawMsAt(x, scroll))
+    }
+
+    @Test
+    fun `overlay trim can pan past the shortened end and recover both source edges`() {
+        val overlay = ProjectVideoOverlay("a", 1_000L, 6_000L, 30_000L,
+            VideoLayers(extra = listOf(VideoLayer("a.mp4", 2_000L))))
+        val g = TimelineGeometry(emptyList(), overlay.endMs, 0.08f, 10f, 420f)
+        assertEquals(0.0, g.maxScroll.toDouble(), 0.01)
+        val scroll = overlayTrimScrollLimit(g, overlay)
+        assertEquals(1_920.0, scroll.toDouble(), 0.01)
+        val restored = overlay.trimEnd(g.rawMsAt(g.widthPx - g.edgePx, scroll) - overlay.endMs)
+        assertEquals(overlay.sourceLengthMs, restored.toMs)
+        assertEquals(0L, restored.trimStart(-1_000L).startMs)
+        assertEquals(1_000L, restored.trimStart(-1_000L).source.fromMs)
     }
 
     @Test

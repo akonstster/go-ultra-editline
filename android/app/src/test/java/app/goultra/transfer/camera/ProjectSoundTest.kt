@@ -66,6 +66,43 @@ class ProjectSoundTest {
     }
 
     @Test
+    fun `overlay audio follows its trim and mute without changing the music level`() {
+        val overlay = ProjectVideoOverlay("a", 100, 1_000, 1_000, VideoLayers(extra = listOf(VideoLayer("a.mp4", 200))))
+        val sound = overlay.audioClip("a.mp4")
+        val music = ProjectAudioClip("music", ProjectMusic("music.mp3", lengthMs = 1_000))
+        val silent = sound.copy(id = "silent", source = ProjectMusic("silent.mp4", lengthMs = 1_000))
+        var levels = emptyMap<String, Double>()
+        val positions = mutableListOf<Long>()
+        val pcm = ByteArray(4_096 * 4)
+        ProjectSound.Wave(listOf(music), 1_000, { uri ->
+            if (uri == "silent.mp4") null else object : ClipAudio.PcmSource {
+                override val rate = 48_000
+                override val channels = 1
+                override val durationMs = 1_000L
+                override val delayFrames = 0
+                override fun read(from: Long, count: Int): ShortArray {
+                    if (uri == "a.mp4") positions += from
+                    return ShortArray(count) { 16_384 }
+                }
+                override fun release() = Unit
+            }
+        }, position = 44 + 19_200L * 4, clipLevels = { levels }, overlays = listOf(sound, silent),
+            masterLevels = { 0.25f to 0.5f }).use { wave ->
+            val samples = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(pcm.size, wave.read(pcm, 0, pcm.size))
+            assertEquals(12_288.toShort(), samples.getShort(0))
+            levels = mapOf(sound.id to 0.0)
+            assertEquals(pcm.size, wave.read(pcm, 0, pcm.size))
+            assertEquals(4_096.toShort(), samples.getShort(0))
+            levels = mapOf(sound.id to 1.0)
+            assertEquals(pcm.size, wave.read(pcm, 0, pcm.size))
+            assertEquals(12_288.toShort(), samples.getShort(0))
+        }
+        assertEquals(listOf(24_000L, 28_096L, 32_192L, 36_288L), positions)
+        assertEquals(0.0, overlay.copy(muted = true).audioClip("a.mp4").volume, 0.0)
+    }
+
+    @Test
     fun `the clips' sound and the music are added at their own levels`() {
         val clips = floatArrayOf(0.5f, -0.5f)
         val music = floatArrayOf(0.2f, 0.2f)

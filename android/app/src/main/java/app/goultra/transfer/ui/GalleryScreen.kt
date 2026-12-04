@@ -231,13 +231,13 @@ fun GalleryScreen(
                 if (!vm.editorOnly) Tab(vm.tab == Tab.CAMERA, { vm.tab = Tab.CAMERA; vm.touch() }, text = { Text(tr("Камера", "Camera")) })
                 Tab(vm.tab == Tab.PROJECTS, { vm.tab = Tab.PROJECTS; vm.touch() }, text = { Text(tr("Проекты", "Projects")) })
             }
-            if (!vm.editorOnly) PhoneRadiosBanner(vm)
+            if (!editor && !vm.editorOnly) PhoneRadiosBanner(vm)
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 when {
                     !vm.editorOnly && vm.tab == Tab.CAMERA -> CameraTab(vm, connect, onRecord)
                     vm.tab == Tab.PROJECTS -> {
                         val open = vm.seenProject
-                        if (open == null) ProjectsTab(vm) else ProjectScreen(vm, open)
+                        if (open == null) ProjectsTab(vm) else androidx.compose.runtime.key(open.id) { ProjectScreen(vm, open) }
                         // The file editor opens over the project screen as well: a card taps through to its piece.
                         vm.viewing?.let { FileViewer(vm, it, snackbar, vm.projectEditorStartMs) { vm.viewing = null } }
                     }
@@ -432,12 +432,12 @@ private fun FileGrid(vm: CameraController, snackbar: SnackbarHostState) {
             FilterChip(project == null && vm.filter == Filter.ALL, { pick(Filter.ALL) }, { Text(tr("Все %s", "All %s").format(counts.all)) })
             if (vm.projects.isNotEmpty()) Box {
                 FilterChip(project != null, { projectsMenu = true }, {
-                    Text(project?.name ?: tr("Проекты", "Projects"), Modifier.widthIn(max = 160.dp),
+                    Text(project?.let(vm::projectLabel) ?: tr("Проекты", "Projects"), Modifier.widthIn(max = 160.dp),
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 })
                 DropdownMenu(projectsMenu, { projectsMenu = false }) {
                     for (item in vm.projects) {
-                        DropdownMenuItem(text = { Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        DropdownMenuItem(text = { Text(vm.projectLabel(item), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                             onClick = { projectsMenu = false; vm.showProjectFiles(item) })
                     }
                 }
@@ -767,7 +767,7 @@ private fun AddToProject(vm: CameraController, selection: List<CameraFile>, onDi
                                 picking = false
                                 placing = p
                             }
-                        }) { Text(p.name) }
+                        }) { Text(vm.projectLabel(p)) }
                     }
                     TextButton({ picking = false; creating = true }) { Text(tr("Новый проект", "New project")) }
                 }
@@ -949,7 +949,7 @@ private fun SelectionActions(vm: CameraController, selection: List<CameraFile>) 
                     }
                     Action(Icons.Filled.ContentPaste, tr("Вставить цвет в выбранные видео", "Paste the colour into the selected videos"),
                         vm.copiedLook != null && videos.isNotEmpty(), vm::pasteLookToSelected)
-                    Action(Icons.Filled.PlaylistRemove, tr("Убрать из списка", "Take off the list"), selection.all { it.isAdded }) {
+                    Action(Icons.Filled.PlaylistRemove, tr("Убрать из списка приложения", "Remove from app list"), selection.all { it.isAdded }) {
                         vm.removeAdded(selection)
                     }
                     Action(Icons.Filled.Delete, tr("Удалить с камеры", "Delete from camera"), camera && !vm.deleting) {

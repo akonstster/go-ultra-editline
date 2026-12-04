@@ -275,7 +275,7 @@ data class Multicam(
     }
 
     fun clips(automatic: Boolean = false, auditionFile: String? = null, fromMs: Long = 0L,
-              untilMs: Long = durationMs): List<ProjectClip> {
+              untilMs: Long = durationMs, preserveBoundaries: Boolean = false): List<ProjectClip> {
         val usable = takes.filter { !it.cutaway && !it.needsReview && it.startMs != null && it.lengthMs > 0 }
         val inserts = cutaways.filter { it.atMs < untilMs && it.endMs > fromMs }
         val lockedEdges = lockedShots.flatMap { listOf(it.first, it.last + 1L) }.toSet()
@@ -308,7 +308,7 @@ data class Multicam(
                 else -> ProjectClip(source.file, from, from + stop - start, auto = automatic)
             }
             val last = out.lastOrNull()
-            if ((insert != null || start !in lockedEdges) && previousInsert == insert &&
+            if (!preserveBoundaries && (insert != null || start !in lockedEdges) && previousInsert == insert &&
                 last != null && last.file == clip.file && last.muteSource == clip.muteSource &&
                 (last.toMs == clip.fromMs || clip.file == GAP_FILE)) {
                 out[out.lastIndex] = last.copy(toMs = last.toMs + clip.durationMs)

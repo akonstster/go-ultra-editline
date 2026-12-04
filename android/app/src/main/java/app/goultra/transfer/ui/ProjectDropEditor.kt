@@ -113,6 +113,8 @@ internal fun ProjectDropEditor(
         Box {
             IconButton({ menu = true }) { Icon(Icons.Filled.MoreVert, tr("Меню", "Menu")) }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                Text(clip.source.name, Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 DropdownMenuItem(
                     text = { Text(tr("Добавить дроп", "Add drop")) },
                     onClick = {
@@ -138,7 +140,7 @@ internal fun ProjectDropEditor(
                     enabled = beat != null && beat != selected && beat !in drops,
                 )
                 DropdownMenuItem(
-                    text = { Text(tr("Главный", "Main drop")) },
+                    text = { Text(tr("Назначить главным", "Set as main drop")) },
                     onClick = {
                         menu = false
                         onPrimary()

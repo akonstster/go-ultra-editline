@@ -112,7 +112,7 @@ internal fun MontageSheet(vm: CameraController, project: Project, groupId: Strin
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Filled.ContentCut, null, Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
-                Text(tr("Монтаж", "Montage"), style = MaterialTheme.typography.titleMedium)
+                Text(tr("Автомонтаж", "Auto montage"), style = MaterialTheme.typography.titleMedium)
             }
             Spacer(Modifier.height(8.dp))
             Text(
@@ -260,7 +260,7 @@ internal fun MontageSheet(vm: CameraController, project: Project, groupId: Strin
             }
             if (project.previous != null && !running) {
                 TextButton({ confirmUndo = true }, Modifier.fillMaxWidth().padding(top = 2.dp)) {
-                    Text(tr("Отменить авто", "Undo auto"))
+                    Text(tr("Вернуть куски до автомонтажа", "Restore pre-montage clips"))
                 }
             }
             vm.montageNote?.let { note ->
@@ -300,13 +300,13 @@ internal fun MontageSheet(vm: CameraController, project: Project, groupId: Strin
                         )
                     } else if (project.previous != null) {
                         tr(
-                            "Текущий автомонтаж будет заменён, а исходные куски останутся в «Отменить авто».",
-                            "The current auto montage will be replaced; the original pieces stay under \"Undo auto\".",
+                            "Текущий автомонтаж будет заменён. Можно будет вернуть куски, которые были до первого автомонтажа.",
+                            "This replaces the current montage. You can restore the clips from before the first auto montage.",
                         )
                     } else {
                         tr(
-                            "Текущая последовательность будет заменена. Исходные куски можно вернуть через «Отменить авто».",
-                            "The current sequence will be replaced. The original pieces can be restored with \"Undo auto\".",
+                            "Текущая последовательность будет заменена. Куски можно будет вернуть в состояние до автомонтажа.",
+                            "This replaces the current sequence. You can restore the clips as they were before auto montage.",
                         )
                     },
                 )
@@ -325,7 +325,7 @@ internal fun MontageSheet(vm: CameraController, project: Project, groupId: Strin
     if (confirmUndo) {
         AlertDialog(
             onDismissRequest = { confirmUndo = false },
-            title = { Text(tr("Отменить автомонтаж?", "Undo the auto montage?")) },
+            title = { Text(tr("Вернуть куски до автомонтажа?", "Restore pre-montage clips?")) },
             text = {
                 Text(
                     tr(

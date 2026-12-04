@@ -41,7 +41,7 @@ object ProjectExport {
      * the sound is made anew then ([ProjectSound]).
      */
     fun canCopy(clips: List<ProjectClip>): Boolean =
-        clips.isNotEmpty() && clips.none { it.role == ProjectClip.Role.STILL }
+        clips.isNotEmpty() && clips.none { it.role == ProjectClip.Role.STILL || it.hasCompositing }
 
     /** A file name made of the project's name: only what every gallery takes, and never empty. */
     fun fileStem(name: String): String =

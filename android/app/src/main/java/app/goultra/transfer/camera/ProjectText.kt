@@ -36,13 +36,16 @@ data class CaptionStyle(
         .put("scale", scale.toDouble()).put("outline", outline.toDouble())
 
     companion object {
+        internal const val MIN_SCALE = 0.5f
+        internal const val MAX_SCALE = 2.25f
+
         fun from(o: JSONObject?) = if (o == null) CaptionStyle() else CaptionStyle(
             runCatching { CaptionFont.valueOf(o.optString("font")) }.getOrDefault(CaptionFont.BOLD),
             o.optInt("color", -1), o.optInt("background", 0xD9000000.toInt()),
             o.optDouble("x", 0.5).toFloat().coerceIn(0f, 1f),
             o.optDouble("y", 0.84).toFloat().coerceIn(0f, 1f),
             o.optInt("weight").takeIf { it in 100..900 },
-            o.optDouble("scale", 1.0).toFloat().coerceIn(0.75f, 2.25f),
+            o.optDouble("scale", 1.0).toFloat().coerceIn(MIN_SCALE, MAX_SCALE),
             o.optDouble("outline", 0.0).toFloat().coerceIn(0f, 0.15f),
         )
     }

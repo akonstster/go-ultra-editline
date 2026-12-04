@@ -14,6 +14,27 @@ import java.nio.file.Files
  */
 class ProjectTest {
     @Test
+    fun `projects saved as copies keep their independent clip flag`() {
+        val savedCopy = sample().copy(independentClips = true)
+        assertEquals(savedCopy, Project.decode(Project.encode(savedCopy)))
+    }
+
+    @Test
+    fun `variants keep the open montage and remain siblings after branching`() {
+        val store = Projects(Files.createTempDirectory("montage-variants").toFile())
+        val root = sample()
+        store.save(root)
+        val first = store.createVariant(root, root, "Short", root.createdMs + 1)
+        assertEquals(root.copy(id = first.id, name = first.name, createdMs = first.createdMs, variantOf = root.id), first)
+        assertTrue(first.usesLocalPieceEdits)
+        val edited = first.copy(clips = emptyList(), textCues = emptyList())
+        store.save(edited)
+        val second = store.createVariant(root, edited, "Vertical", first.createdMs + 1)
+        assertEquals(edited.copy(id = second.id, name = second.name, createdMs = second.createdMs), second)
+        assertEquals(listOf(second, edited, root), store.list())
+    }
+
+    @Test
     fun `voiceover recording time survives project serialization`() {
         val source = ProjectMusic("file:///voiceovers/take.m4a", lengthMs = 1_000L, recordedAtMs = 1_762_400_000_000L)
         val project = Project("voice", "Voice", audioClips = listOf(ProjectAudioClip("take", source, voiceover = true)))

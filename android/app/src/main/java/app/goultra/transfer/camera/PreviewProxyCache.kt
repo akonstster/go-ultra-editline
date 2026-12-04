@@ -48,6 +48,7 @@ class PreviewProxyCache(context: Context, private val log: (String) -> Unit = {}
         val input: String,
         val effects: List<Effect>,
         val cameraSource: DataSource.Factory? = null,
+        val image: Boolean = false,
     )
 
     companion object {
@@ -117,7 +118,8 @@ class PreviewProxyCache(context: Context, private val log: (String) -> Unit = {}
     internal suspend fun ensureColour(file: CameraFile, colour: ColourRender): File? = ensure(file, null, colour)
 
     private suspend fun ensure(file: CameraFile, sampleMs: Long?, colour: ColourRender?): File? {
-        if (file.kind != MediaKind.VIDEO || colour == null && (!file.isOnPhone || sampleMs == null && !eligible(file))) return null
+        if (file.kind != MediaKind.VIDEO && colour?.image != true ||
+            colour == null && (!file.isOnPhone || sampleMs == null && !eligible(file))) return null
         migrateIfNeeded()
         val existing = when {
             colour != null -> colourProxyFor(file, colour.range)
@@ -138,9 +140,13 @@ class PreviewProxyCache(context: Context, private val log: (String) -> Unit = {}
         val targetHeight = targetHeight(width?.takeIf { it > 0 } ?: 960, height?.takeIf { it > 0 } ?: 540)
         val item = MediaItem.Builder().setUri(Uri.parse(uri))
         val until = colour?.range?.toMs ?: sampleMs
-        if (until != null) item.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
+        val imageMs = colour?.takeIf { it.image }?.range?.let { it.toMs - it.fromMs }
+        if (imageMs != null) item.setImageDurationMs(imageMs)
+        else if (until != null) item.setClippingConfiguration(MediaItem.ClippingConfiguration.Builder()
             .setStartPositionMs(colour?.range?.fromMs ?: 0L).setEndPositionMs(until).build())
-        val edited = EditedMediaItem.Builder(item.build())
+        val edited = EditedMediaItem.Builder(item.build()).apply {
+            if (imageMs != null) setDurationUs(imageMs * 1_000L).setFrameRate(30)
+        }
             .setEffects(
                 Effects(
                     emptyList(),
