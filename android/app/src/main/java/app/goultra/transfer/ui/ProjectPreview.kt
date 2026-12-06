@@ -92,6 +92,7 @@ import androidx.media3.extractor.jpeg.JpegExtractor
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.AspectRatioFrameLayout
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 import app.goultra.transfer.camera.CameraFile
 import app.goultra.transfer.camera.ProjectClip
 import app.goultra.transfer.camera.ProjectMusic
@@ -228,18 +229,33 @@ internal fun ProjectPreview(
     onSeeked: () -> Unit = {},
     onScrub: (Long) -> Unit,
     keepProjectTime: Boolean = false,
+    onLiveFallback: (Boolean) -> Unit = {},
+    draftVideoFrame: ((Long) -> ProjectClip?)? = null,
     voiceover: ProjectVoiceover,
     editorOpen: Boolean,
 ) {
     val context = LocalContext.current
     // Every piece with its file: the real one, or — out of reach — a stand-in played as its card's frame.
-    val originals = clips.map { e ->
-        val real = vm.previewFile(e.value.file)
-        Piece(e, real ?: vm.offlineFile(e.value.file), offline = real == null)
-    }
+    val originals by remember(clips, vm) { derivedStateOf {
+        val sources = mutableMapOf<String, Pair<CameraFile, Boolean>>()
+        clips.map { item ->
+            val name = item.value.file
+            val (file, offline) = sources.getOrPut(name) {
+                val real = vm.previewFile(name)
+                (real ?: vm.offlineFile(name)) to (real == null)
+            }
+            Piece(item, file, offline)
+        }
+    } }
     val colourEnabled = AppPrefs.projectPreviewColour
     val colourKeys = if (colourEnabled) vm.lookKeys else emptyMap()
+    val hasEffects = remember(clips) { clips.any { it.value.hasCompositing } }
+    var liveFailed by remember(clips, frame, backgroundColour, colourKeys, vm.conn) { mutableStateOf(false) }
+    val wantsLive = hasEffects && !liveFailed && framingDraft == null
+    val onLiveFallbackNow by rememberUpdatedState(onLiveFallback)
+    LaunchedEffect(liveFailed) { onLiveFallbackNow(liveFailed) }
     var playing by remember { mutableStateOf(false) }
+    var playStartedAt by remember { mutableLongStateOf(0L) }
     var dragging by remember { mutableStateOf<Float?>(null) }
     val availableProxyVersion = vm.previewProxyVersion
     var playlistProxyVersion by remember { mutableIntStateOf(availableProxyVersion) }
@@ -248,11 +264,11 @@ internal fun ProjectPreview(
         if (!playing && dragging == null) playlistProxyVersion = availableProxyVersion
     }
     val editingFraming = framingDraft != null
-    val items = remember(originals, colourKeys, frame, backgroundColour, playlistProxyVersion, editingFraming) {
+    val items = remember(originals, colourKeys, frame, backgroundColour, playlistProxyVersion, editingFraming, wantsLive) {
         originals.map { piece ->
-            val composite = if (!editingFraming || piece.clip.videoLayers?.layout != null)
+            val composite = if (!wantsLive && (!editingFraming || piece.clip.videoLayers?.layout != null))
                 vm.layersPreviewUri(piece.file, piece.clip, frame, backgroundColour) else null
-            val coloured = colourKeys[piece.file.name]?.let { vm.colouredPreviewUri(piece.file, piece.clip, it) }
+            val coloured = if (wantsLive) null else colourKeys[piece.file.name]?.let { vm.colouredPreviewUri(piece.file, piece.clip, it) }
             val uri = composite ?: coloured ?: if (piece.offline) null else vm.previewPlaybackUri(piece.file)
             piece.copy(offline = uri == null, playbackUri = uri, coloured = composite != null || coloured != null,
                 composited = composite != null)
@@ -262,10 +278,10 @@ internal fun ProjectPreview(
         originals.asSequence().map { it.file }.distinctBy { it.name }.filter(vm::canColourPhoto)
             .mapNotNull { file -> colourKeys[file.name]?.let(ColorLook::decode)?.let { file.name to it } }.toMap()
     }
-    val signature = items.joinToString("|") {
-        "${it.clip.file}:${it.clip.fromMs}-${it.clip.toMs}:${it.clip.muteSource}:${it.playbackUri}"
-    } +
-        ":proxy$playlistProxyVersion:colour$colourEnabled"
+    val signature = remember(items, playlistProxyVersion, colourEnabled) {
+        items.joinToString("|") { "${it.clip.file}:${it.clip.fromMs}-${it.clip.toMs}:${it.clip.muteSource}:${it.playbackUri}" } +
+            ":proxy$playlistProxyVersion:colour$colourEnabled"
+    }
     val pieceStarts = remember(items) { startsOf(items.map { it.clip }) }
     // Read by the clock's loop, which outlives a composition: a list captured once named the wrong card after a change.
     val onPlayingNow by rememberUpdatedState(onPlaying)
@@ -286,6 +302,7 @@ internal fun ProjectPreview(
     // The preload manager reads the pieces around the current one into the same disk cache the player uses. The
     // target control keeps it to the neighbours: a project may hold hundreds of pieces, but only a few are useful now.
     val preloadIndex = remember { AtomicInteger(0) }
+    val compositionOwnsVideo = remember { AtomicBoolean(false) }
     // Photos and offline frames are skipped: their decode is local and quick, and their image renderer shares the
     // PhotoSink the preview draws — a preloaded next photo must not appear over the current piece.
     val noPreload = remember { java.util.concurrent.ConcurrentHashMap.newKeySet<Int>() }
@@ -301,7 +318,7 @@ internal fun ProjectPreview(
             }
         }.experimentalSetEnableMediaCodecVideoRendererPrewarming(prewarmVideo)
         val target = TargetPreloadStatusControl<Int, DefaultPreloadManager.PreloadStatus> { index ->
-            if (index in noPreload) {
+            if (compositionOwnsVideo.get() || index in noPreload) {
                 DefaultPreloadManager.PreloadStatus.PRELOAD_STATUS_NOT_PRELOADED
             } else when (index - preloadIndex.get()) {
                 // A montage piece is often 2–4 s, but a hand-cut one can be longer: eight seconds ahead covers a whole
@@ -329,9 +346,10 @@ internal fun ProjectPreview(
     }
     // What the player holds right now: its indices mean this list, not the one just composed.
     val inPlayer = remember(player) { mutableListOf<Piece>() }
+    val inPlayerStarts = remember(player) { mutableListOf<Long>() }
     // The same pieces in the same order, only their cards' places moved (a photo taken out before them): no rebuild,
     // but the cards they stand for are the new ones.
-    SideEffect {
+    LaunchedEffect(items, player) {
         if (inPlayer.size == items.size && inPlayer.indices.all { index ->
                 val old = inPlayer[index]
                 val new = items[index]
@@ -348,10 +366,14 @@ internal fun ProjectPreview(
     // The piece the player is on: its picture is what the preview shows when that piece is a still.
     var current by remember(player) { mutableIntStateOf(0) }
     var videoAspect by remember(player) { mutableStateOf<Float?>(null) }
-    val totalMs = items.sumOf { it.clip.durationMs }
+    val totalMs = remember(items) { items.sumOf { it.clip.durationMs } }
     // The clock of the whole timeline: absolute milliseconds, and its total.
     var shown by remember { mutableLongStateOf(0L) }
     val shownTotal = maxOf(totalMs, audioEndMs)
+    val liveClips = remember(clips) { clips.map { it.value } }
+    val live = rememberLiveProjectVideo(vm, wantsLive, liveClips, frame, backgroundColour, colourKeys, colourEnabled,
+        playlistProxyVersion, factory, position = { seek ?: dragging?.toLong() ?: shown }, onFailure = { liveFailed = true })
+    val liveNow by rememberUpdatedState(live)
     // The same window the preloader can open. Buffering still counts as playback for the camera's idle timer.
     val pictureRemaining by remember(totalMs) { derivedStateOf { shown < totalMs } }
     val cameraOverlay by remember(overlayAudio) { derivedStateOf {
@@ -361,7 +383,10 @@ internal fun ProjectPreview(
     } }
     val needsCamera = playing && (cameraOverlay || pictureRemaining && (current until minOf(items.size, current + 5)).any { index ->
         val piece = items[index]
-        !piece.offline && !piece.file.isOnPhone && !piece.coloured
+        (!piece.offline && !piece.file.isOnPhone && !piece.coloured) ||
+            live != null && piece.clip.compositingLayers().any { style ->
+                style.visibleLayers().any { vm.previewFile(it.file)?.isOnPhone == false }
+            }
     })
     DisposableEffect(vm, needsCamera) {
         if (needsCamera) vm.setProjectCameraPlayback(true)
@@ -369,9 +394,24 @@ internal fun ProjectPreview(
     }
     val musicPlayer = rememberProjectMusicPlayer(audioClips, overlayAudio, shownTotal, beats, musicVolume, videoVolume, clickVolume,
         vm::openProjectMixAudio)
-    val recordingGain = voiceover.playbackGain
+    val originalSoundIsSilent = remember(items) {
+        items.all { it.clip.role == ProjectClip.Role.STILL || it.clip.sourceSoundGain <= 0.0 }
+    }
     var audioBuffering by remember(musicPlayer) { mutableStateOf(false) }
     var audioFailed by remember(musicPlayer) { mutableStateOf(false) }
+    // The mix already clocks this composition. Don't open every file a second time for a silent transport.
+    val skipPictureTransport = live != null && musicPlayer != null && originalSoundIsSilent && !audioFailed
+    val skipPictureTransportNow by rememberUpdatedState(skipPictureTransport)
+    SideEffect {
+        val hasLiveVideo = live != null
+        val tracks = player.trackSelectionParameters
+        if ((C.TRACK_TYPE_VIDEO in tracks.disabledTrackTypes) != hasLiveVideo) {
+            player.trackSelectionParameters = tracks.buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, hasLiveVideo).build()
+        }
+        if (compositionOwnsVideo.getAndSet(hasLiveVideo) != hasLiveVideo) preload.invalidate()
+    }
+    val recordingGain = voiceover.playbackGain
     SideEffect {
         voiceover.playingPosition = {
             if (!playing || dragging != null) null
@@ -404,6 +444,7 @@ internal fun ProjectPreview(
     }
 
     fun setPlaying(enabled: Boolean) {
+        if (enabled && !playing) playStartedAt = shown
         playing = enabled
         if (enabled) {
             musicPlayer?.volume = voiceover.playbackGain
@@ -411,9 +452,10 @@ internal fun ProjectPreview(
         }
         if (enabled && musicPlayer?.playerError != null) musicPlayer.prepare()
         musicPlayer?.playWhenReady = enabled && dragging == null
-        player.playWhenReady = enabled && dragging == null &&
+        player.playWhenReady = !skipPictureTransportNow && enabled && dragging == null &&
             (musicPlayer == null || musicPlayer.isPlaying || musicPlayer.playerError != null)
         if (!enabled) {
+            liveNow?.player?.pause()
             voiceover.finish()
             videoSync.reset()
             setVideoSpeed(1f)
@@ -436,12 +478,14 @@ internal fun ProjectPreview(
         setVideoSpeed(1f)
         val lengths = lengthsOf(inPlayer.map { it.clip })
         val target = projectMs.coerceIn(0L, shownTotal)
-        if (lengths.isNotEmpty()) {
+        if (!skipPictureTransportNow && lengths.isNotEmpty()) {
             val (index, at) = seekPoint(lengths, target.coerceAtMost(lengths.sum()))
             player.seekTo(index, at)
             preloadAt(index)
         }
         seekMusic(target)
+        liveNow?.seek(target)
+        if (playing && liveNow?.hasFrame != true) playStartedAt = target
         shown = target
         onClockNow(target, playing && dragging == null)
     }
@@ -467,7 +511,7 @@ internal fun ProjectPreview(
             override fun onEvents(playerState: Player, events: Player.Events) {
                 audioBuffering = playerState.playbackState == Player.STATE_BUFFERING
                 audioFailed = playerState.playerError != null
-                player.playWhenReady = playing && dragging == null && (playerState.isPlaying || audioFailed)
+                player.playWhenReady = !skipPictureTransportNow && playing && dragging == null && (playerState.isPlaying || audioFailed)
                 if (audioFailed && clips.isEmpty() && playing) setPlaying(false)
             }
 
@@ -590,9 +634,20 @@ internal fun ProjectPreview(
     }
     // The playlist follows the pieces: one item per piece, cut at its range. DefaultMediaSourceFactory honours the
     // clipping — a progressive source would play the whole file.
-    LaunchedEffect(signature, player) {
+    LaunchedEffect(signature, player, skipPictureTransport) {
         videoSync.reset()
         setVideoSpeed(1f)
+        if (skipPictureTransport) {
+            player.playWhenReady = false
+            player.clearMediaItems()
+            if (loadedMedia.isNotEmpty()) preload.removeMediaItems(loadedMedia.toList())
+            loadedMedia.clear()
+            inPlayer.clear()
+            inPlayer.addAll(items)
+            inPlayerStarts.clear()
+            inPlayerStarts.addAll(pieceStarts)
+            return@LaunchedEffect
+        }
         // A rebuild keeps the piece and the place in it: the piece is looked up in the list the player held (its index
         // meant that list), then found again in the new order — a move or an addition must not jump to another piece.
         val previous = inPlayer.getOrNull(player.currentMediaItemIndex)
@@ -628,13 +683,15 @@ internal fun ProjectPreview(
             val sameCard = items.indexOfFirst { it.at.index == previous?.at?.index && it.clip == clip }
             if (sameCard >= 0) sameCard else items.indexOfFirst { it.clip == clip }
         } ?: -1
-        val preserveClock = keepProjectTime || inPlayer.any { it.clip.overlayStack.isNotEmpty() }
+        val preserveClock = keepProjectTime || hasEffects || inPlayer.any { it.clip.overlayStack.isNotEmpty() }
         val absolute = if (preserveClock && items.isNotEmpty()) seekPoint(lengthsOf(items.map { it.clip }), seek ?: shown) else null
         val startAt = absolute?.first ?: at.coerceAtLeast(0)
         val position = absolute?.second ?: if (at >= 0) minOf(was!!.second, items[at].clip.durationMs) else 0L
         player.playWhenReady = false
         inPlayer.clear()
         inPlayer.addAll(items)
+        inPlayerStarts.clear()
+        inPlayerStarts.addAll(startsOf(items.map { it.clip }))
         applyVideoGain(items.getOrNull(startAt)?.clip)
         if (sources.isEmpty()) player.clearMediaItems() else player.setMediaSources(sources, startAt, position)
         if (oldMedia.isNotEmpty()) preload.removeMediaItems(oldMedia)
@@ -645,9 +702,11 @@ internal fun ProjectPreview(
     }
     LaunchedEffect(player, musicPlayer, shownTotal, totalMs) {
         while (true) {
-            val now = inPlayer.toList()
-            val lengths = lengthsOf(now.map { it.clip })
-            val pictureAt = clockAt(lengths, player.currentMediaItemIndex, player.currentPosition)
+            val now = inPlayer
+            val index = player.currentMediaItemIndex
+            val piece = now.getOrNull(index)
+            val pictureAt = if (piece == null) player.currentPosition.coerceAtLeast(0L) else
+                inPlayerStarts[index] + player.currentPosition.coerceIn(0L, piece.clip.durationMs)
             val at = SystemClock.elapsedRealtime()
             val musicAt = musicPlayer?.takeIf { it.playerError == null }?.currentPosition
             val musicRunning = musicAt != null && musicPlayer?.isPlaying == true
@@ -662,19 +721,28 @@ internal fun ProjectPreview(
                 }
             }
             val syncAt = musicAt?.takeIf {
-                playing && dragging == null && musicRunning && player.isPlaying && lengths.isNotEmpty() && it < totalMs
+                liveNow == null && playing && dragging == null && musicRunning && player.isPlaying &&
+                    now.isNotEmpty() && it < totalMs
             }
+            liveNow?.follow(shown, playing && dragging == null && (musicRunning || musicAt == null && player.isPlaying))
             val correction = videoSync.update(pictureAt, syncAt, at, player.playbackParameters.speed, clipAudioAudible())
             setVideoSpeed(correction.speed)
             correction.seekToMs?.let { target ->
-                val (index, pos) = seekPoint(lengths, target)
-                player.seekTo(index, pos)
-                preloadAt(index)
+                val (jump, pos) = seekPoint(lengthsOf(now.map { it.clip }), target)
+                player.seekTo(jump, pos)
+                preloadAt(jump)
                 vm.log("предпросмотр: видео догоняет музыку вперёд на ${target - pictureAt} мс после задержки")
             }
-            now.getOrNull(player.currentMediaItemIndex)?.let { resume = it.clip to player.currentPosition.coerceAtLeast(0L) }
+            val activeIndex = if (skipPictureTransportNow) {
+                val found = inPlayerStarts.binarySearch(shown)
+                if (found >= 0) found else -found - 2
+            } else player.currentMediaItemIndex
+            if (skipPictureTransportNow && activeIndex >= 0) current = activeIndex
+            if (!skipPictureTransportNow) now.getOrNull(activeIndex)?.let {
+                resume = it.clip to player.currentPosition.coerceAtLeast(0L)
+            }
             // Told to the screen: its card is marked in the strip and the strip follows it.
-            onPlayingNow(now.getOrNull(player.currentMediaItemIndex)?.at?.index?.takeIf { shown <= totalMs })
+            onPlayingNow(now.getOrNull(activeIndex)?.at?.index?.takeIf { shown <= totalMs })
             // And the project's own clock, for the timeline: the line it draws must move with the picture, so the loop
             // is quick while the film plays and slow while it stands.
             onClockNow(dragging?.toLong() ?: shown, playing && dragging == null)
@@ -699,6 +767,10 @@ internal fun ProjectPreview(
         seekProject(ms)
         onSeekedNow()
     }
+    val videoDragging = draftVideoFrame != null
+    LaunchedEffect(videoDragging) {
+        if (videoDragging && playing) setPlaying(false)
+    }
 
     Column(Modifier.fillMaxWidth()) {
         if (shownTotal > 0L || captions.isNotEmpty() || captionDraft != null || voiceover.recording)
@@ -709,6 +781,7 @@ internal fun ProjectPreview(
         val heightLimit = if (captionDraft != null) (maxHeight - 52.dp).coerceAtLeast(0.dp) else maxPreview
         val height = minOf(maxWidth / aspect, maxPreview, heightLimit)
         val visiblePiece = inPlayer.getOrNull(current)
+        val livePicture = live?.takeIf { shown < totalMs || shownTotal == totalMs }
         val piece = visiblePiece?.takeIf {
             (it.clip.file != Multicam.GAP_FILE || it.composited) && (audioEndMs <= totalMs || shown < totalMs)
         }
@@ -722,7 +795,7 @@ internal fun ProjectPreview(
                 if (w > 0 && h > 0) w.toFloat() / h else null
             } ?: aspect
         val framing = framingDraft ?: piece?.let { items.getOrNull(current)?.clip?.framing } ?: ClipFraming()
-        val fit = if (piece?.composited == true) FrameFit.FIT else framing.fit ?: frame.fit
+        val fit = if (piece?.composited == true || livePicture != null) FrameFit.FIT else framing.fit ?: frame.fit
         val placement = framing.placement(inputAspect, aspect, fit)
         val texture = frame.fit == FrameFit.FILL || clips.any { it.value.framing.fit == FrameFit.FILL } || framingDraft != null
         val moveNow by rememberUpdatedState(onReframe)
@@ -748,7 +821,9 @@ internal fun ProjectPreview(
             translationY = size.height * placement.y
         } else Modifier
         Box(Modifier.size(height * aspect, height).clipToBounds().background(Color(backgroundColour)).then(drag)) {
-            key(colourEnabled, texture) {
+            if (livePicture != null) {
+                LiveCompositionSurface(livePicture, Modifier.fillMaxSize())
+            } else key(colourEnabled, texture) {
                 AndroidView(
                     factory = { ctx ->
                         val view = if (texture) LayoutInflater.from(ctx).inflate(R.layout.picker_video_preview, null) as PlayerView
@@ -765,9 +840,10 @@ internal fun ProjectPreview(
                     modifier = Modifier.fillMaxSize().then(if (texture) enlarged else Modifier),
                 )
             }
-            if (piece == null || solid != null && !piece.composited) {
+            val blank = piece == null && (visiblePiece?.clip?.file == Multicam.GAP_FILE || shown >= totalMs || items.isEmpty())
+            if (livePicture == null && (blank || solid != null && piece?.composited != true)) {
                 Box(Modifier.matchParentSize().background(Color(solid ?: backgroundColour)))
-            } else if (decoded != null) {
+            } else if (livePicture == null && decoded != null) {
                 val look = piece?.let { photoLooks[it.file.name] }
                 if (look != null && !look.isPlain(false)) {
                     val bitmap = remember(decoded) {
@@ -790,7 +866,7 @@ internal fun ProjectPreview(
                     Image(bitmap, null, Modifier.fillMaxSize().then(enlarged),
                         contentScale = if (fill) ContentScale.FillBounds else ContentScale.Fit)
                 }
-            } else {
+            } else if (livePicture == null) {
                 // Until it comes, the piece's own card picture stands in (it is already on the phone): a full photo
                 // over the camera's Wi-Fi takes a moment.
                 val now = piece?.takeIf { it.image || it.offline }
@@ -804,9 +880,23 @@ internal fun ProjectPreview(
                 if (stand != null) Image(stand, null, Modifier.fillMaxSize().then(enlarged),
                     contentScale = if (fill) ContentScale.FillBounds else ContentScale.Fit)
             }
-            if (!playing && framingDraft == null && visiblePiece?.clip?.hasCompositing == true && !visiblePiece.composited) {
-                val offset = (shown - pieceStarts.getOrElse(current) { shown }).coerceIn(0L, (visiblePiece.clip.durationMs - 1).coerceAtLeast(0))
-                VideoCompositionStill(vm, visiblePiece.clip, offset, frame, backgroundColour, Modifier.matchParentSize())
+            val waitingForLive = playing && wantsLive && livePicture?.hasFrame != true
+            val cursor = seek ?: dragging?.toLong() ?: if (waitingForLive) playStartedAt else shown
+            val draftFrame = draftVideoFrame?.invoke(cursor)
+            val stillFrame = if (draftFrame != null) draftFrame to 0L
+            else if (framingDraft == null && (!playing || dragging != null || wantsLive && livePicture?.hasFrame != true)) {
+                val index = pieceStarts.indexOfLast { it <= cursor }
+                val cursorPiece = items.getOrNull(index)
+                val startingLive = wantsLive && livePicture?.hasFrame != true
+                if (cursorPiece != null && (startingLive || cursorPiece.clip.hasCompositing) &&
+                    (!cursorPiece.composited || livePicture != null) &&
+                    (cursor < totalMs || shownTotal == totalMs)) {
+                    val offset = (cursor - pieceStarts[index]).coerceIn(0L, (cursorPiece.clip.durationMs - 1).coerceAtLeast(0L))
+                    cursorPiece.clip to offset
+                } else null
+            } else null
+            if (stillFrame != null) {
+                VideoCompositionStill(vm, stillFrame.first, stillFrame.second, frame, backgroundColour, Modifier.matchParentSize())
             }
             if (captions.isNotEmpty() || captionDraft != null) {
                 CaptionPicture(captions, { shown }, captionDraft,

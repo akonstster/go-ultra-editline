@@ -109,6 +109,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -2771,7 +2772,7 @@ class CameraController(private val app: Application) {
                 lookKeys[f.name].takeIf { AppPrefs.projectPreviewColour })
         }
         val colour = if (AppPrefs.projectPreviewColour) lookKeys[file.name] else null
-        return previewColourRange(file, clip, "layers-v5|${layers.map { it.pictureOnly().toJson() }}|$inputs|$frame|$background|${clip.framing}|$colour")
+        return previewColourRange(file, clip, "layers-v7|${layers.map { it.pictureOnly().toJson() }}|$inputs|$frame|$background|${clip.framing}|$colour")
     }
 
     internal fun layersPreviewUri(file: CameraFile, clip: ProjectClip, frame: ProjectFrame, background: Int): String? =
@@ -2779,22 +2780,32 @@ class CameraController(private val app: Application) {
             previewProxyCache.colourProxyFor(file, range)?.let { android.net.Uri.fromFile(it).toString() }
         }
 
+    private val DIAG_NO_LIVE_LAYERS = false
+
+    private data class LiveLayerAsset(val movie: LayerMovie, val colour: List<ColorStep>)
+
     @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
-    private suspend fun projectPictureEffects(clip: ProjectClip, width: Int, height: Int, frame: ProjectFrame,
-                                              background: Int, preview: Boolean): List<androidx.media3.common.Effect> {
+    private fun projectCanvas(clip: ProjectClip, width: Int, height: Int, frame: ProjectFrame, background: Int): ProjectCanvasEffect {
         val layers = clip.videoLayers
         val zones = layers?.zones().orEmpty()
         val split = layers?.layout != null
         val solid = clip.file == Multicam.GAP_FILE || ProjectSolid.colour(clip.file) != null
-        val base = ProjectCanvasEffect(width, height, background, stretch = solid,
+        return ProjectCanvasEffect(width, height, background, stretch = solid,
             framing = if (split) layers.baseFraming else clip.framing, defaultFit = frame.fit,
             zone = zones.firstOrNull() ?: VideoZone(0f, 0f, 1f, 1f),
             backgroundOnly = clip.file == Multicam.GAP_FILE, cover = split)
+    }
+
+    @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
+    private suspend fun projectPictureEffects(clip: ProjectClip, width: Int, height: Int, frame: ProjectFrame,
+                                              background: Int, preview: Boolean): List<androidx.media3.common.Effect> {
+        val base = projectCanvas(clip, width, height, frame, background)
         val effects = buildList {
             for (stack in clip.compositingLayers()) {
                 val layerZones = stack.zones()
                 for ((index, layer) in stack.extra.take(stack.extraSlots).withIndex()) {
                     if (layer == null) continue
+                    val zone = if (stack.layout != null) layerZones[index + 1] else layerZones.first()
                     val file = (if (preview) previewFile(layer.file) else projectFile(layer.file)) ?: error(layer.file)
                     val movie = if (file.isOnPhone) {
                         val proxy = if (preview) previewProxyCache.ensure(file) else null
@@ -2810,13 +2821,90 @@ class CameraController(private val app: Application) {
                         val table = if (look.lut && look.strength > 0f && isILog(file)) lut() else null
                         exportEffects(table, look, minOf(file.width ?: height, file.height ?: height)).filterIsInstance<ColorStep>()
                     }
-                    add(VideoLayerEffect(movie, layer, stack,
-                        if (stack.layout != null) layerZones[index + 1] else layerZones.first(),
-                        colour, maxOf(width, height)))
+                    add(VideoLayerEffect(movie, layer, stack, zone, colour, maxOf(width, height)))
                 }
             }
         }
         return listOf(base) + effects
+    }
+
+    @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
+    internal suspend fun liveProjectComposition(clips: List<ProjectClip>, frame: ProjectFrame, background: Int,
+                                                useColour: Boolean): androidx.media3.transformer.Composition {
+        val (w, h) = frame.size()
+        // Live layouts redraw several textures per displayed frame. Keep the working canvas compact;
+        // precise export and the cached still editor use their own sizes.
+        val scale = minOf(1f, 720f / maxOf(w, h))
+        val width = (w * scale / 2f).toInt().coerceAtLeast(1) * 2
+        val height = (h * scale / 2f).toInt().coerceAtLeast(1) * 2
+        log("живой предпросмотр: холст ${width}×${height}")
+        val names = clips.flatMap { clip ->
+            listOf(clip.file) + clip.compositingLayers().flatMap { style -> style.visibleLayers().map { it.file } }
+        }.distinct()
+        val files = names.mapNotNull { name -> previewFile(name)?.let { name to it } }.toMap()
+        val colours = files.mapValues { (_, file) ->
+            val look = if (useColour) look(file) else null
+            if (look == null) emptyList() else {
+                val table = if (look.lut && look.strength > 0f && isILog(file)) lut() else null
+                exportEffects(table, look, minOf(width, height))
+            }
+        }
+        val layerInputs = clips.flatMap { it.compositingLayers().flatMap(VideoLayers::visibleLayers) }.map { it.file }.distinct()
+        // DIAGNOSTIC (build 106): no upper-layer decoders, base only — checks whether they cause the cut stalls.
+        val assets = if (DIAG_NO_LIVE_LAYERS) emptyMap() else layerInputs.mapNotNull { name ->
+            val file = files[name] ?: return@mapNotNull null
+            val movie = if (file.isOnPhone) {
+                val uri = android.net.Uri.parse(previewPlaybackUri(file))
+                LayerMovie { setDataSource(app, uri, null) }
+            } else {
+                if (conn != ConnState.Connected || name in missingFiles) return@mapNotNull null
+                val proxy = session.previewUri(file)
+                val source = session.indexSource(file.copy(uri = proxy, size = file.size.takeIf { proxy == file.uri }))
+                LayerMovie { setDataSource(source.fork()) }
+            }
+            name to LiveLayerAsset(movie, colours[name].orEmpty().filterIsInstance<ColorStep>())
+        }.toMap()
+        var startUs = 0L
+        val windows = clips.map { clip ->
+            val split = clip.videoLayers?.takeIf { it.layout != null }
+            val splitZones = split?.zones().orEmpty()
+            val pictures = List(3) { slot ->
+                val layer = split?.extra?.getOrNull(slot)
+                val asset = layer?.let { assets[it.file] }
+                if (split != null && layer != null && asset != null && slot < split.extraSlots)
+                    LiveLayerPicture(layer, split, splitZones[slot + 1], asset.movie, asset.colour)
+                else null
+            } + clip.compositingLayers().filter { it.layout == null }.map { style ->
+                val layer = style.extra.firstOrNull()
+                val asset = layer?.let { assets[it.file] }
+                if (layer != null && asset != null) LiveLayerPicture(layer, style, style.zones().first(), asset.movie, asset.colour)
+                else null
+            }
+            LiveLayerWindow(startUs, pictures).also { startUs += clip.durationMs * 1_000L }
+        }
+        val base = liveBaseClips(clips)
+        val canvas = mutableMapOf<LiveBaseGeometry, ProjectCanvasEffect>()
+        val sequence = androidx.media3.transformer.EditedMediaItemSequence.Builder(setOf(androidx.media3.common.C.TRACK_TYPE_VIDEO))
+        for (clip in base) {
+            currentCoroutineContext().ensureActive()
+            val file = files[clip.file]
+            val still = file == null || clip.role == ProjectClip.Role.STILL
+            val uri = if (file == null) offlineStill(offlineFile(clip.file), clip.fromMs) else previewPlaybackUri(file)
+            val media = androidx.media3.common.MediaItem.Builder().setUri(uri)
+            if (still) media.setImageDurationMs(clip.durationMs)
+            else media.setClippingConfiguration(androidx.media3.common.MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(clip.fromMs).setEndPositionMs(clip.toMs).build())
+            val effect = canvas.getOrPut(liveBaseGeometry(clip)) { projectCanvas(clip, width, height, frame, background) }
+            val effects = colours[clip.file].orEmpty() + effect
+            val item = androidx.media3.transformer.EditedMediaItem.Builder(media.build()).setRemoveAudio(true)
+                .setDurationUs(if (still) clip.durationMs * 1_000L else clip.toMs * 1_000L)
+                .setEffects(androidx.media3.transformer.Effects(emptyList(), effects))
+            if (still) item.setFrameRate(30)
+            sequence.addItem(item.build())
+        }
+        return androidx.media3.transformer.Composition.Builder(sequence.build())
+            .setEffects(androidx.media3.transformer.Effects(emptyList(), listOf(LiveCompositionLayers(windows, ::log))))
+            .build()
     }
 
     internal fun pickerPlaybackSources(file: CameraFile, includeSample: Boolean = true): List<String> {
@@ -2844,7 +2932,7 @@ class CameraController(private val app: Application) {
      * then the rest. An encoder and the player compete for the same hardware, so playback cancels the work rather than
      * stuttering; the next pause resumes it. Camera files already play their own light copy (LRV) and are skipped.
      */
-    fun prepareProjectProxies(p: Project, atMs: Long, paused: Boolean) {
+    fun prepareProjectProxies(p: Project, atMs: Long, paused: Boolean, renderEffects: Boolean = true) {
         if (!paused) {
             previewProxyJob?.cancel()
             previewProxyJob = null
@@ -2853,13 +2941,17 @@ class CameraController(private val app: Application) {
             return
         }
         val ordered = previewProxyOrder(p, atMs)
-        val composed = ordered.mapNotNull { (file, clip) -> layersPreviewRange(file, clip, p.frame, p.backgroundColour)
-            ?.let { Triple(file, clip, it) } }.distinct()
-        val coloured = if (AppPrefs.projectPreviewColour) ordered.mapNotNull { (file, clip) ->
+        val composed = if (renderEffects) ordered.take(24).mapNotNull { (file, clip) ->
+            layersPreviewRange(file, clip, p.frame, p.backgroundColour)?.let { Triple(file, clip, it) }
+        }.distinct() else emptyList()
+        val coloured = if (renderEffects && AppPrefs.projectPreviewColour) ordered.mapNotNull { (file, clip) ->
             if (clip.hasCompositing || file.kind != MediaKind.VIDEO) return@mapNotNull null
             lookKeys[file.name]?.let { file to previewColourRange(file, clip, it) }
         }.distinct() else emptyList()
-        val plain = ordered.map { it.first }.filter { it.isOnPhone && it.kind == MediaKind.VIDEO }.distinctBy { it.name }
+        val plain = (ordered.map { it.first } + ordered.asSequence().flatMap { (_, clip) ->
+            clip.compositingLayers().asSequence().flatMap { it.visibleLayers() }.map { it.file }
+        }.distinct().mapNotNull(::previewFile).toList())
+            .filter { it.isOnPhone && it.kind == MediaKind.VIDEO }.distinctBy { it.name }
         val count = composed.size + coloured.size + plain.size
         if (count == 0) {
             stopProjectProxies()

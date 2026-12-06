@@ -1,6 +1,11 @@
 package app.goultra.transfer.camera
 
+import app.goultra.transfer.ui.LiveStallAction
+import app.goultra.transfer.ui.LiveVideoResync
+import app.goultra.transfer.ui.LiveVideoStallGuard
 import app.goultra.transfer.ui.layerViewport
+import app.goultra.transfer.ui.liveBaseClips
+import app.goultra.transfer.ui.maskDistance
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -8,11 +13,64 @@ import org.junit.Test
 
 class VideoLayersTest {
     @Test
+    fun `frozen video gets a single recovery attempt while audio keeps advancing`() {
+        val guard = LiveVideoStallGuard()
+        assertEquals(LiveStallAction.NONE, guard.check(100, true, 0, 0))
+        assertEquals(LiveStallAction.NONE, guard.check(1_599, true, 100, 1_000))
+        assertEquals(LiveStallAction.SEEK, guard.check(1_600, true, 100, 1_000))
+        assertEquals(LiveStallAction.NONE, guard.check(3_099, true, 100, 2_500))
+        assertEquals(LiveStallAction.NONE, guard.check(3_100, true, 3_080, 1_000))
+        assertEquals(LiveStallAction.FALL_BACK, guard.check(4_580, true, 3_080, 2_500))
+        assertEquals(LiveStallAction.NONE, guard.check(6_080, true, 3_080, 3_000))
+        assertEquals(LiveStallAction.NONE, guard.check(6_100, false, 3_080, 3_000))
+        assertEquals(LiveStallAction.NONE, guard.check(9_000, true, 3_080, 0))
+    }
+
+    @Test
+    fun `preview resync waits for visible recovery and cannot repeatedly flush the decoder`() {
+        val sync = LiveVideoResync()
+        assertFalse(sync.shouldSeek(0, 900, displaying = true))
+        assertFalse(sync.shouldSeek(1_499, 900, displaying = true))
+        assertFalse(sync.shouldSeek(1_500, 900, displaying = false))
+        assertFalse(sync.shouldSeek(2_000, 900, displaying = true))
+        assertTrue(sync.shouldSeek(3_500, 900, displaying = true))
+        sync.reset(3_500)
+        assertFalse(sync.shouldSeek(4_000, 1_100, displaying = true))
+        assertFalse(sync.shouldSeek(11_499, 1_100, displaying = true))
+        assertTrue(sync.shouldSeek(11_500, 1_100, displaying = true))
+    }
+
+    @Test
+    fun `mask geometry uses physical distances across aspect ratios`() {
+        fun distance(shape: VideoMask, x: Float, y: Float, aspect: Float) =
+            maskDistance(shape, false, x / aspect, y, 0.3f / aspect, 0.3f, aspect)
+        for (shape in listOf(VideoMask.HEART, VideoMask.STAR, VideoMask.ROUNDED)) {
+            assertEquals(distance(shape, 0.17f, -0.07f, 16f / 9), distance(shape, 0.17f, -0.07f, 9f / 16), 0.00001f)
+        }
+        assertEquals(0.02f, distance(VideoMask.STAR, 0f, -0.32f, 16f / 9), 0.00001f)
+        assertEquals(0.02f, distance(VideoMask.ROUNDED, 0.32f, 0f, 9f / 16), 0.00001f)
+        val oval = VideoLayers(mask = VideoMask.OVAL, ovalTurned = true)
+        assertEquals(oval, VideoLayers.from(oval.toJson()))
+        assertEquals(0f, maskDistance(VideoMask.OVAL, true, 0f, 0.3f, 0.3f, 0.3f, 1f), 0.00001f)
+        assertEquals(0f, distance(VideoMask.OVAL, 0.3f, 0f, 1f), 0.00001f)
+    }
+
+    @Test
+    fun `preview keeps a continuous base across changes to overlay sources`() {
+        val layout = VideoLayers(VideoLayout.COLUMNS, listOf(VideoLayer("one.mp4")))
+        val first = ProjectClip("main.mp4", 100, 1_100, videoLayers = layout)
+        val second = first.copy(fromMs = 1_100, toMs = 2_100,
+            videoLayers = layout.copy(extra = listOf(VideoLayer("two.mp4"))))
+        val third = second.copy(fromMs = 2_100, toMs = 3_100, videoLayers = layout.copy(layout = VideoLayout.ROWS))
+        assertEquals(listOf(first.copy(toMs = 2_100), third), liveBaseClips(listOf(first, second, third)))
+    }
+
+    @Test
     fun `feather keeps the mask viewport and the same part of the source`() {
         val full = VideoZone(0f, 0f, 1f, 1f)
         val mask = VideoLayers(mask = VideoMask.CIRCLE, width = 0.4f, height = 0.5f)
-        assertEquals(layerViewport(mask.copy(feather = 0f), full, 16f / 9),
-            layerViewport(mask.copy(feather = 0.2f), full, 16f / 9))
+        assertEquals(layerViewport(mask.copy(feather = 0f), full),
+            layerViewport(mask.copy(mask = VideoMask.OVAL, feather = 0.2f), full))
     }
 
     @Test

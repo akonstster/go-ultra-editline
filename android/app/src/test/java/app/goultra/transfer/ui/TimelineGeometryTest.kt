@@ -8,6 +8,7 @@ import app.goultra.transfer.camera.ProjectMusic
 import app.goultra.transfer.camera.ProjectVideoOverlay
 import app.goultra.transfer.camera.VideoLayer
 import app.goultra.transfer.camera.VideoLayers
+import app.goultra.transfer.camera.VideoLayout
 import app.goultra.transfer.camera.audioRenderClips
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -18,6 +19,36 @@ import org.junit.Test
  * zooming about the fingers, following the clock, and dragging the music along.
  */
 class TimelineGeometryTest {
+    @Test
+    fun `overlay move snaps either end without changing its duration and trim respects the source`() {
+        val overlay = ProjectVideoOverlay("a", 905, 1_100, 1_600,
+            VideoLayers(extra = listOf(VideoLayer("a.mp4", fromMs = 100))))
+        val cuts = listOf(0L, 1_000L, 1_950L, 2_500L)
+        val moved = checkNotNull(snapOverlay(overlay, cuts, 100, OverlayDragEdge.MOVE))
+        assertEquals(1_950L, moved.first.endMs)
+        assertEquals(overlay.durationMs, moved.first.durationMs)
+        val trimmed = checkNotNull(snapOverlay(overlay, cuts, 100, OverlayDragEdge.START))
+        assertEquals(195L, trimmed.first.source.fromMs)
+        assertEquals(overlay.endMs, trimmed.first.endMs)
+        assertEquals(null, snapOverlay(overlay, listOf(700), 250, OverlayDragEdge.START))
+    }
+
+    @Test
+    fun `preview applies pending placement at the fixed cursor without altering the project`() {
+        val layer = VideoLayer("a.mp4", sourceEndMs = 2_000)
+        val overlay = ProjectVideoOverlay("mask", 800, 2_000, 2_000, VideoLayers(extra = listOf(layer)))
+        val base = ProjectClip("main.mp4", 1_000, 4_000)
+        val moved = videoDraftFrame(600, base, 600, listOf(overlay), VideoDragDraft.Overlay(overlay.copy(startMs = 100)))
+        assertEquals(500L, moved.overlayStack.single().extra.single()?.fromMs)
+        assertEquals(800L, overlay.startMs)
+
+        val card = base.copy(videoLayers = VideoLayers(VideoLayout.COLUMNS, listOf(layer)))
+        val source = TimelineSplitSource(0, card, 0, 1, layer)
+        val delayed = VideoDragDraft.Zone(source, layer.copy(delayMs = 800))
+        assertEquals(null, videoDraftFrame(600, card, 600, emptyList(), delayed).videoLayers?.extra?.single())
+        assertEquals(100L, videoDraftFrame(900, card, 900, emptyList(), delayed).videoLayers?.extra?.single()?.fromMs)
+    }
+
     private fun track(id: String, start: Long, row: Int, duration: Long = 6_000) =
         ProjectAudioClip(id, ProjectMusic(id, lengthMs = duration), startMs = start, lane = row)
 

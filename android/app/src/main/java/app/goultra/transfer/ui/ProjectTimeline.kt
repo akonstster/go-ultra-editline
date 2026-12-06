@@ -206,6 +206,8 @@ internal fun ProjectTimeline(
     onOverlaySelected: (ProjectVideoOverlay, Long) -> Unit = { _, _ -> },
     onOverlayEdited: (ProjectVideoOverlay) -> Unit = {},
     onSplitSourceEdited: (TimelineSplitSource, Long) -> Unit = { _, _ -> },
+    onOverlayDragFocus: (ProjectVideoOverlay) -> Unit = {},
+    onVideoDraft: (VideoDragDraft?) -> Unit = {},
 ) {
     val density = LocalDensity.current
     val context = LocalContext.current
@@ -520,8 +522,10 @@ internal fun ProjectTimeline(
             geometry = ::geomNow,
             scroll = ::visibleScroll,
         )
+        val overlayCuts = remember(p.clips) { (startsOf(p.clips) + p.clips.sumOf { it.durationMs }).distinct() }
         VideoOverlayLane(vm, overlayRows, Modifier.offset(y = videoHeight), overlayRowHeight, selectedOverlay,
             ::geomNow, ::visibleScroll, { zoomClock ?: drawMusicMs ?: clockMs },
+            overlayCuts, onOverlayDragFocus, onVideoDraft,
             onOverlaySelected, onOverlayEdited, vm::saveVideoOverlay,
             onTrimActive = { trimmingOverlay = it; touchedAt = System.currentTimeMillis() },
             onTrimPan = { delta, overlay ->
@@ -531,7 +535,7 @@ internal fun ProjectTimeline(
                 }
             })
         SplitVideoLane(vm, splitSources, Modifier.offset(y = videoHeight + overlayHeight), overlayRowHeight,
-            ::geomNow, ::visibleScroll, { zoomClock ?: drawMusicMs ?: clockMs }, onSplitSourceEdited)
+            ::geomNow, ::visibleScroll, { zoomClock ?: drawMusicMs ?: clockMs }, onSplitSourceEdited, onVideoDraft)
         // Tap either lane to move the playhead. In the audio lane a tap also selects the clip under the finger.
         if (p.clips.isNotEmpty()) Box(
             Modifier.fillMaxWidth().height(videoHeight).align(Alignment.TopCenter)

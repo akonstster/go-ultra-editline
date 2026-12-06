@@ -51,6 +51,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.key
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -99,13 +100,7 @@ import app.goultra.transfer.camera.transform
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
-import kotlin.math.atan2
-import kotlin.math.floor
-import kotlin.math.hypot
-import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 @Composable
 internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: ProjectClip, at: Long, frame: ProjectFrame,
@@ -172,7 +167,7 @@ internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: Pro
         val framing = if (active == 0) draft.baseFraming else current?.framing
         val bitmap = pictures.getOrNull(active)
         if (framing == null || bitmap == null) return
-        val zone = if (split) draft.zones()[active] else layerViewport(draft, draft.zones().first(), aspect)
+        val zone = if (split) draft.zones()[active] else layerViewport(draft, draft.zones().first())
         reframe(change(framing, bitmap.width.toFloat() / bitmap.height, zone))
     }
     val onTransform by rememberUpdatedState<(Offset, Offset, Float) -> Unit>({ focus, pan, scale ->
@@ -280,7 +275,7 @@ internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: Pro
                     } else {
                         val zone = draft.zones().first()
                         drawMovie(base, zone, clip.framing.copy(fit = clip.framing.fit ?: frame.fit))
-                        if (!fullFrame) drawMaskedMovie(image1, mask, draft, aspect, zone)
+                        if (!fullFrame) drawMaskedMovie(image1, mask, draft, zone)
                     }
                 }
             }
@@ -310,9 +305,14 @@ internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: Pro
             } else if (current != null) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(VideoMask.entries) { shape ->
-                        val icon = maskImage(VideoLayers(mask = shape, width = 0.78f, height = 0.78f, feather = 0f), 1f, 48)
+                        val turned = shape == VideoMask.OVAL && draft.ovalTurned
+                        val icon = maskImage(VideoLayers(mask = shape, width = 0.78f, height = 0.78f,
+                            feather = 0f, ovalTurned = turned), 1f, 48)
                         val colour = MaterialTheme.colorScheme.onSecondaryContainer
-                        CompositionTile(draft.mask == shape, shape.label(), { draft = draft.copy(mask = shape) }) {
+                        CompositionTile(draft.mask == shape, shape.label(), {
+                            draft = if (draft.mask == VideoMask.OVAL && shape == VideoMask.OVAL)
+                                draft.copy(ovalTurned = !draft.ovalTurned) else draft.copy(mask = shape)
+                        }) {
                             icon?.let { Image(it, null, Modifier.size(40.dp), colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(colour)) }
                         }
                     }
@@ -432,14 +432,16 @@ private fun CompositionTab(selected: Boolean, text: String, onClick: () -> Unit)
 }
 
 @Composable
-private fun sourceFrame(vm: CameraController, source: Pair<String, Long>?, exact: Boolean = false) =
-    key(source, if (AppPrefs.projectPreviewColour) source?.let { vm.lookKeys[it.first] } else null) {
-    produceState<ImageBitmap?>(null) {
-        value = source?.let { (name, at) ->
-            val file = vm.previewFile(name) ?: return@let null
-            val look = vm.lookKeys[name].takeIf { AppPrefs.projectPreviewColour }
-            vm.layerStill(file, at.coerceIn(0L,
-                (file.durationSec?.times(1000L)?.minus(1) ?: Long.MAX_VALUE).coerceAtLeast(0L)), look, exact)
+private fun sourceFrame(vm: CameraController, source: Pair<String, Long>?, exact: Boolean = false): androidx.compose.runtime.State<ImageBitmap?> {
+    val look = if (AppPrefs.projectPreviewColour) source?.let { vm.lookKeys[it.first] } else null
+    val request by rememberUpdatedState(source to look)
+    return produceState<ImageBitmap?>(null, vm, exact) {
+        // Keep the last frame visible while decoding. A fast drag only queues the latest request.
+        snapshotFlow { request }.collect { (picture, grade) ->
+            value = picture?.let { (name, at) ->
+                val file = vm.previewFile(name) ?: return@let null
+                vm.layerStill(file, at.coerceAtLeast(0L), grade, exact)
+            }
         }
     }
 }
@@ -450,18 +452,19 @@ internal fun VideoCompositionStill(vm: CameraController, clip: ProjectClip, offs
     val (width, height) = frame.size()
     val aspect = width.toFloat() / height
     val backdrop by sourceFrame(vm, clip.file.takeUnless { it == app.goultra.transfer.camera.Multicam.GAP_FILE }
-        ?.let { it to (clip.fromMs + offset) })
+        ?.let { it to (clip.fromMs + offset) }, exact = true)
     val styles = clip.compositingLayers().map { it.shifted(offset) }
     val samples = styles.mapIndexed { index, style ->
         key(index) {
             val pictures = style.extra.take(style.extraSlots).mapIndexed { slot, layer ->
-                key(slot) { sourceFrame(vm, layer?.let { it.file to it.fromMs }).value }
+                key(slot) { sourceFrame(vm, layer?.let { it.file to it.fromMs }, exact = true).value }
             }
             val mask = if (style.layout == null) maskImage(style, aspect) else null
             Triple(style, pictures, mask)
         }
     }
-    Canvas(modifier.background(Color(background))) {
+    val hasBase = backdrop != null || clip.role == ProjectClip.Role.STILL
+    Canvas(if (hasBase) modifier.background(Color(background)) else modifier) {
         val full = VideoZone(0f, 0f, 1f, 1f)
         val split = samples.firstOrNull()?.takeIf { it.first.layout != null }
         if (split == null) drawMovie(backdrop, full, clip.framing.copy(fit = clip.framing.fit ?: frame.fit))
@@ -473,12 +476,12 @@ internal fun VideoCompositionStill(vm: CameraController, clip: ProjectClip, offs
             }
         }
         samples.forEach { (style, extras, mask) ->
-            if (style.layout == null) drawMaskedMovie(extras.firstOrNull(), mask, style, aspect, full)
+            if (style.layout == null) drawMaskedMovie(extras.firstOrNull(), mask, style, full)
         }
     }
 }
 
-private fun DrawScope.drawMaskedMovie(image: ImageBitmap?, mask: ImageBitmap?, style: VideoLayers, aspect: Float, zone: VideoZone) {
+private fun DrawScope.drawMaskedMovie(image: ImageBitmap?, mask: ImageBitmap?, style: VideoLayers, zone: VideoZone) {
     if (image == null || mask == null) return
     val paint = Paint().apply {
         alpha = style.opacity
@@ -491,7 +494,7 @@ private fun DrawScope.drawMaskedMovie(image: ImageBitmap?, mask: ImageBitmap?, s
     }
     drawIntoCanvas { it.saveLayer(Rect(0f, 0f, size.width, size.height), paint) }
     try {
-        val viewport = layerViewport(style, zone, aspect)
+        val viewport = layerViewport(style, zone)
         val framing = style.extra.firstOrNull()?.framing ?: ClipFraming(FrameFit.FILL)
         if (style.feather > 0) drawMaskPicture(image, viewport, framing) else drawMovie(image, viewport, framing, cover = true)
         drawImage(mask, dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()), blendMode = BlendMode.DstIn)
@@ -583,49 +586,19 @@ private fun DrawScope.drawMovie(bitmap: ImageBitmap?, zone: VideoZone, framing: 
 @Composable
 private fun maskImage(layers: VideoLayers, aspect: Float, side: Int = 192): ImageBitmap? {
     val shape = layers.mask
+    val turned = layers.ovalTurned
     val x = layers.x
     val y = layers.y
     val w = layers.width / 2
     val h = layers.height / 2
     val feather = layers.feather
     val invert = layers.invert
-    val image by produceState<ImageBitmap?>(null, listOf(shape, x, y, w, h, feather, invert, aspect)) {
+    val image by produceState<ImageBitmap?>(null, listOf(shape, turned, x, y, w, h, feather, invert, aspect)) {
         value = withContext(Dispatchers.Default) {
             val pixels = IntArray(side * side) { i ->
                 val qx = (i % side + 0.5f) / side - x
                 val qy = (i / side + 0.5f) / side - y
-                val nx = qx / w
-                val ny = qy / h
-                val r = min(w, h)
-                val d = when (shape) {
-                    VideoMask.HORIZONTAL -> qy
-                    VideoMask.VERTICAL -> qx * aspect
-                    VideoMask.DIAGONAL -> (qx - qy) * 0.707f
-                    VideoMask.CIRCLE -> hypot(qx * aspect, qy) - min(w * aspect, h)
-                    VideoMask.OVAL -> (hypot(nx, ny) - 1) * r
-                    VideoMask.DIAMOND -> (abs(nx) + abs(ny) - 1) * r
-                    VideoMask.HEART -> {
-                        val hy = -ny + 0.15f
-                        val edge = nx * nx + hy * hy - 0.74f
-                        (edge * edge * edge - nx * nx * hy * hy * hy) * r
-                    }
-                    VideoMask.STAR -> {
-                        val step = 0.62831853f
-                        val angle = atan2(nx, -ny) / step
-                        val spoke = floor(angle)
-                        val f = angle - spoke
-                        val a0 = if (spoke.toInt() and 1 == 0) 1f else 0.48f
-                        val a1 = 1.48f - a0
-                        val radius = a0 * a1 * sin(step) / (a1 * sin((1 - f) * step) + a0 * sin(f * step)).coerceAtLeast(0.001f)
-                        (hypot(nx, ny) - radius) * r
-                    }
-                    else -> {
-                        val corner = if (shape == VideoMask.ROUNDED) r * 0.32f else 0f
-                        val dx = abs(qx) - w + corner
-                        val dy = abs(qy) - h + corner
-                        hypot(dx.coerceAtLeast(0f), dy.coerceAtLeast(0f)) + min(maxOf(dx, dy), 0f) - corner
-                    }
-                } * if (invert) -1 else 1
+                val d = maskDistance(shape, turned, qx, qy, w, h, aspect) * if (invert) -1 else 1
                 val t = if (feather > 0) ((d + feather) / (2 * feather)).coerceIn(0f, 1f) else if (d > 0) 1f else 0f
                 ((255 * (1f - t * t * (3f - 2f * t))).roundToInt() shl 24) or 0x00ffffff
             }

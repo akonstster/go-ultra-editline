@@ -56,7 +56,40 @@ import app.goultra.transfer.camera.ProjectClip
 import app.goultra.transfer.camera.VideoLayer
 import app.goultra.transfer.camera.VideoLayout
 import kotlin.math.floor
+import kotlin.math.abs
 import kotlin.math.roundToLong
+
+internal sealed interface VideoDragDraft {
+    data class Overlay(val clip: ProjectVideoOverlay) : VideoDragDraft
+    data class Zone(val source: TimelineSplitSource, val layer: VideoLayer) : VideoDragDraft
+}
+
+internal enum class OverlayDragEdge { MOVE, START, END }
+
+internal fun snapOverlay(clip: ProjectVideoOverlay, cuts: List<Long>, toleranceMs: Long,
+                         edge: OverlayDragEdge): Pair<ProjectVideoOverlay, Long>? {
+    if (toleranceMs <= 0L) return null
+    val edges = when (edge) {
+        OverlayDragEdge.MOVE -> listOf(clip.startMs, clip.endMs)
+        OverlayDragEdge.START -> listOf(clip.startMs)
+        OverlayDragEdge.END -> listOf(clip.endMs)
+    }
+    return edges.flatMap { at ->
+        val index = cuts.binarySearch(at)
+        val candidates = if (index >= 0) listOf(cuts[index]) else listOfNotNull(cuts.getOrNull(-index - 2), cuts.getOrNull(-index - 1))
+        candidates.mapNotNull { cut ->
+            val delta = cut - at
+            if (abs(delta) > toleranceMs) return@mapNotNull null
+            val adjusted = when (edge) {
+                OverlayDragEdge.MOVE -> clip.copy(startMs = (clip.startMs + delta).coerceAtLeast(0L))
+                OverlayDragEdge.START -> clip.trimStart(delta)
+                OverlayDragEdge.END -> clip.trimEnd(delta)
+            }
+            val shifted = if (at == clip.startMs) adjusted.startMs else adjusted.endMs
+            if (shifted == cut) Triple(adjusted, cut, abs(delta)) else null
+        }
+    }.minByOrNull { it.third }?.let { it.first to it.second }
+}
 
 internal fun videoOverlayRows(clips: List<ProjectVideoOverlay>): List<List<ProjectVideoOverlay>> {
     val rows = mutableListOf<MutableList<ProjectVideoOverlay>>()
@@ -70,6 +103,7 @@ internal fun videoOverlayRows(clips: List<ProjectVideoOverlay>): List<List<Proje
 @Composable
 internal fun VideoOverlayLane(vm: CameraController, rows: List<List<ProjectVideoOverlay>>, modifier: Modifier, rowHeight: Dp,
                              selected: String?, geometry: () -> TimelineGeometry, scroll: () -> Float, clock: () -> Long,
+                             cuts: List<Long>, onDragFocus: (ProjectVideoOverlay) -> Unit, onDraft: (VideoDragDraft?) -> Unit,
                              onSelect: (ProjectVideoOverlay, Long) -> Unit, onEdit: (ProjectVideoOverlay) -> Unit,
                              onCommit: (ProjectVideoOverlay, ProjectVideoOverlay) -> Unit,
                              onTrimActive: (Boolean) -> Unit, onTrimPan: (Float, ProjectVideoOverlay) -> Unit) {
@@ -84,12 +118,32 @@ internal fun VideoOverlayLane(vm: CameraController, rows: List<List<ProjectVideo
     val currentScroll by rememberUpdatedState(scroll)
     val pan by rememberUpdatedState(onTrimPan)
     val trimActive by rememberUpdatedState(onTrimActive)
+    val focus by rememberUpdatedState(onDragFocus)
+    val drawDraft by rememberUpdatedState(onDraft)
+    val currentCuts by rememberUpdatedState(cuts)
     var pending by remember { mutableStateOf<ProjectVideoOverlay?>(null) }
+    var snapAt by remember { mutableStateOf<Long?>(null) }
     var trim by remember { mutableStateOf<OverlayTrim?>(null) }
-    fun pixelsToTime(px: Float) = (px / currentGeometry().pxPerMs.coerceAtLeast(0.0001f)).roundToLong()
+    val snapPx = with(density) { 7.dp.toPx() }
+    fun updatePending(raw: ProjectVideoOverlay, edge: OverlayDragEdge) {
+        val tolerance = (snapPx / currentGeometry().pxPerMs.coerceAtLeast(0.0001f)).roundToLong().coerceAtMost(180L)
+        val snapped = snapOverlay(raw, currentCuts, tolerance, edge)
+        val next = snapped?.first ?: raw
+        pending = next
+        snapAt = snapped?.second
+        drawDraft(VideoDragDraft.Overlay(next))
+    }
+    fun finishGesture() {
+        pending = null
+        snapAt = null
+        trim = null
+        drawDraft(null)
+        trimActive(false)
+    }
     fun applyTrim(drag: OverlayTrim) {
         val delta = ((drag.distance + currentScroll() - drag.initialScroll) / drag.scale).roundToLong()
-        pending = if (drag.start) drag.clip.trimStart(delta) else drag.clip.trimEnd(delta)
+        if (drag.start) updatePending(drag.clip.trimStart(delta), OverlayDragEdge.START)
+        else updatePending(drag.clip.trimEnd(delta), OverlayDragEdge.END)
     }
     val edge = with(density) { 30.dp.toPx() }
     val speed = with(density) { 420.dp.toPx() }
@@ -157,21 +211,29 @@ internal fun VideoOverlayLane(vm: CameraController, rows: List<List<ProjectVideo
                                     }
                                     .pointerInput(clip.id) {
                                         var drag = 0f
+                                        var scale = 1f
                                         var original: ProjectVideoOverlay? = null
                                         detectDragGesturesAfterLongPress(
                                             onDragStart = {
                                                 drag = 0f
                                                 original = source
+                                                scale = currentGeometry().pxPerMs.coerceAtLeast(0.0001f)
                                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                select(source, source.startMs)
+                                                focus(source)
+                                                pending = source
+                                                drawDraft(VideoDragDraft.Overlay(source))
+                                                trimActive(true)
                                             },
                                             onDrag = { change, distance ->
                                                 change.consume()
                                                 drag += distance.x
-                                                original?.let { pending = it.copy(startMs = (it.startMs + pixelsToTime(drag)).coerceAtLeast(0)) }
+                                                original?.let {
+                                                    val start = (it.startMs + (drag / scale).roundToLong()).coerceAtLeast(0L)
+                                                    updatePending(it.copy(startMs = start), OverlayDragEdge.MOVE)
+                                                }
                                             },
-                                            onDragEnd = { original?.let { before -> pending?.let { commit(before, it) } }; pending = null },
-                                            onDragCancel = { pending = null },
+                                            onDragEnd = { original?.let { before -> pending?.let { commit(before, it) } }; finishGesture() },
+                                            onDragCancel = { finishGesture() },
                                         )
                                     }, contentAlignment = Alignment.CenterStart) {
                                     LayerThumbnails(vm, shown.source.file, shown.source.fromMs, shown.sourceLengthMs,
@@ -206,6 +268,8 @@ internal fun VideoOverlayLane(vm: CameraController, rows: List<List<ProjectVideo
                                                         trim = OverlayTrim(original, start,
                                                             geometry.rawX(if (start) original.startMs else original.endMs, initial),
                                                             initial, geometry.pxPerMs.coerceAtLeast(0.0001f))
+                                                        pending = original
+                                                        drawDraft(VideoDragDraft.Overlay(original))
                                                         trimActive(true)
                                                     },
                                                     onHorizontalDrag = { change, dx ->
@@ -218,11 +282,9 @@ internal fun VideoOverlayLane(vm: CameraController, rows: List<List<ProjectVideo
                                                     },
                                                     onDragEnd = {
                                                         trim?.let { before -> pending?.let { commit(before.clip, it) } }
-                                                        trim = null
-                                                        pending = null
-                                                        trimActive(false)
+                                                        finishGesture()
                                                     },
-                                                    onDragCancel = { trim = null; pending = null; trimActive(false) },
+                                                    onDragCancel = { finishGesture() },
                                                 )
                                             }, contentAlignment = if (start) Alignment.CenterStart else Alignment.CenterEnd) {
                                             Box(Modifier.padding(horizontal = 3.dp).width(3.dp).height(16.dp)
@@ -237,6 +299,10 @@ internal fun VideoOverlayLane(vm: CameraController, rows: List<List<ProjectVideo
             }
         }
         Canvas(Modifier.matchParentSize()) {
+            snapAt?.let { cut ->
+                val x = currentGeometry().rawX(cut, currentScroll())
+                if (x in 0f..size.width) drawLine(palette.tertiary, Offset(x, 0f), Offset(x, size.height), 2.dp.toPx())
+            }
             val x = currentGeometry().rawX(clock(), currentScroll())
             if (x in 0f..size.width) drawLine(palette.primary, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
         }
@@ -289,12 +355,13 @@ internal fun timelineSplitSources(project: Project): List<List<TimelineSplitSour
 @Composable
 internal fun SplitVideoLane(vm: CameraController, rows: List<List<TimelineSplitSource>>, modifier: Modifier, rowHeight: Dp,
                             geometry: () -> TimelineGeometry, scroll: () -> Float, clock: () -> Long,
-                            onEdit: (TimelineSplitSource, Long) -> Unit) {
+                            onEdit: (TimelineSplitSource, Long) -> Unit, onDraft: (VideoDragDraft?) -> Unit) {
     if (rows.isEmpty()) return
     val palette = MaterialTheme.colorScheme
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val edit by rememberUpdatedState(onEdit)
+    val drawDraft by rememberUpdatedState(onDraft)
     val geom by rememberUpdatedState(geometry)
     val shownScroll by rememberUpdatedState(scroll)
     BoxWithConstraints(modifier.fillMaxWidth().background(palette.surfaceVariant)) {
@@ -353,11 +420,16 @@ internal fun SplitVideoLane(vm: CameraController, rows: List<List<TimelineSplitS
                                         distance = 0f
                                         scale = geom().pxPerMs.coerceAtLeast(0.0001f)
                                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        drawDraft(VideoDragDraft.Zone(current, current.layer))
                                     },
                                     onDrag = { change, delta ->
                                         change.consume()
                                         distance += delta.x
-                                        original?.let { pending = it.layer.alignBy((distance / scale).roundToLong(), it.parent.durationMs) }
+                                        original?.let {
+                                            val next = it.layer.alignBy((distance / scale).roundToLong(), it.parent.durationMs)
+                                            pending = next
+                                            drawDraft(VideoDragDraft.Zone(it, next))
+                                        }
                                     },
                                     onDragEnd = {
                                         val before = original
@@ -370,8 +442,9 @@ internal fun SplitVideoLane(vm: CameraController, rows: List<List<TimelineSplitS
                                                 }))
                                         }
                                         pending = null
+                                        drawDraft(null)
                                     },
-                                    onDragCancel = { pending = null },
+                                    onDragCancel = { pending = null; drawDraft(null) },
                                 )
                             }, contentAlignment = Alignment.CenterStart) {
                             LayerThumbnails(vm, layer.file, layer.fromMs, layer.sourceEndMs,

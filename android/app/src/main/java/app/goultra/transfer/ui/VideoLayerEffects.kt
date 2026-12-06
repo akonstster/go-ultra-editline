@@ -5,6 +5,8 @@ import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.opengl.EGL14
+import android.opengl.EGLContext
 import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
@@ -15,6 +17,7 @@ import androidx.media3.common.util.GlProgram
 import androidx.media3.common.util.GlUtil
 import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.common.VideoFrameProcessingException
 import androidx.media3.effect.BaseGlShaderProgram
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
@@ -26,7 +29,7 @@ import app.goultra.transfer.camera.VideoZone
 import app.goultra.transfer.camera.placement
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
-import kotlin.math.min
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class LayerMovie(val open: MediaExtractor.() -> Unit)
 
@@ -50,6 +53,7 @@ private class LayerDecoder : AutoCloseable {
     private var inputEnded = false
     private var outputEnded = false
     private var hasFrame = false
+    private var durationUs = Long.MAX_VALUE
     var aspect = 1f
         private set
     var rotation = 0
@@ -65,7 +69,7 @@ private class LayerDecoder : AutoCloseable {
             extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
         } ?: error("Video layer has no video track")
         val format = extractor.getTrackFormat(track)
-        val duration = if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION) else Long.MAX_VALUE
+        durationUs = if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION) else Long.MAX_VALUE
         val width = format.getInteger(MediaFormat.KEY_WIDTH)
         val height = format.getInteger(MediaFormat.KEY_HEIGHT)
         rotation = if (format.containsKey(MediaFormat.KEY_ROTATION)) format.getInteger(MediaFormat.KEY_ROTATION) else 0
@@ -76,7 +80,7 @@ private class LayerDecoder : AutoCloseable {
         format.setInteger(MediaFormat.KEY_ROTATION, 0)
         image.setDefaultBufferSize(width, height)
         extractor.selectTrack(track)
-        extractor.seekTo(atUs.coerceAtMost((duration - 1).coerceAtLeast(0)), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        seekExtractor(atUs)
         MediaCodec.createDecoderByType(requireNotNull(format.getString(MediaFormat.KEY_MIME))).also {
             codec = it
             it.configure(format, surface, null, 0)
@@ -84,11 +88,26 @@ private class LayerDecoder : AutoCloseable {
         }
     }
 
-    fun frameAt(targetUs: Long): Boolean {
+    private fun seekExtractor(atUs: Long) {
+        extractor.seekTo(atUs.coerceIn(0L, (durationUs - 1).coerceAtLeast(0)), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+    }
+
+    fun seek(atUs: Long) {
+        requireNotNull(codec).flush()
+        seekExtractor(atUs)
+        pendingIndex = -1
+        pendingEnd = false
+        inputEnded = false
+        outputEnded = false
+        hasFrame = false
+    }
+
+    fun submitFrame(targetUs: Long, budgetMs: Long): Boolean {
         val decoder = requireNotNull(codec)
         var renderIndex = -1
-        val deadline = SystemClock.elapsedRealtime() + 5_000
+        val deadline = SystemClock.elapsedRealtime() + budgetMs
         while (!outputEnded) {
+            if (SystemClock.elapsedRealtime() >= deadline) break
             if (!inputEnded) {
                 val index = decoder.dequeueInputBuffer(0)
                 if (index >= 0) {
@@ -104,11 +123,8 @@ private class LayerDecoder : AutoCloseable {
                 }
             }
             if (pendingIndex < 0) {
-                val index = decoder.dequeueOutputBuffer(info, 1_000)
-                if (index < 0) {
-                    check(SystemClock.elapsedRealtime() <= deadline) { "Video layer decoder timeout" }
-                    continue
-                }
+                val index = decoder.dequeueOutputBuffer(info, 1_000L)
+                if (index < 0) continue
                 pendingEnd = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                 if (info.size == 0) {
                     decoder.releaseOutputBuffer(index, false)
@@ -127,15 +143,25 @@ private class LayerDecoder : AutoCloseable {
         }
         if (renderIndex >= 0) {
             decoder.releaseOutputBuffer(renderIndex, true)
-            check(frames.tryAcquire(3, TimeUnit.SECONDS)) { "Video layer surface timeout" }
-            image.updateTexImage()
-            image.getTransformMatrix(matrix)
             hasFrame = true
         }
+        return renderIndex >= 0
+    }
+
+    fun receiveFrame(waitMs: Long = 0L): Boolean {
+        val available = if (waitMs == 0L) frames.tryAcquire() else frames.tryAcquire(waitMs, TimeUnit.MILLISECONDS)
+        if (!available) return false
+        image.updateTexImage()
+        image.getTransformMatrix(matrix)
+        return true
+    }
+
+    fun frameAt(targetUs: Long): Boolean {
+        if (submitFrame(targetUs, 5_000L)) check(receiveFrame(3_000L)) { "Video layer surface timeout" }
         return hasFrame
     }
 
-    override fun close() {
+    fun closeMedia() {
         try {
             codec?.release()
         } finally {
@@ -143,9 +169,55 @@ private class LayerDecoder : AutoCloseable {
             surface.release()
             image.release()
             thread.quitSafely()
-            GlUtil.deleteTexture(texture)
         }
     }
+
+    fun closeTexture() = GlUtil.deleteTexture(texture)
+
+    override fun close() {
+        try { closeMedia() } finally { closeTexture() }
+    }
+}
+
+@OptIn(UnstableApi::class)
+private class LayerPainter : AutoCloseable {
+    private val program = GlProgram(LAYER_VERTEX, LAYER_FRAGMENT).apply {
+        setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
+    }
+
+    fun draw(input: Int, source: LayerDecoder, graded: Int?, layer: VideoLayer, controls: VideoLayers,
+             zone: VideoZone, aspect: Float) {
+        val viewport = layerViewport(controls, zone)
+        val placement = layer.framing.placement(source.aspect,
+            aspect * (viewport.right - viewport.left) / (viewport.bottom - viewport.top), FrameFit.FILL, cover = true)
+        val mask = controls.layout == null
+        program.use()
+        program.setSamplerTexIdUniform("uBase", input, 0)
+        program.setSamplerTexIdUniform("uLayer", source.texture, 1)
+        program.setSamplerTexIdUniform("uGraded", graded ?: input, 2)
+        program.setIntUniform("uUseGrade", if (graded != null) 1 else 0)
+        program.setFloatsUniform("uTransform", source.matrix)
+        program.setIntUniform("uRotation", source.rotation / 90)
+        program.setFloatUniform("uAspect", aspect)
+        program.setFloatsUniform("uZone", floatArrayOf(zone.left, zone.top, zone.right, zone.bottom))
+        for (i in 0..1) {
+            val plane = zone.planes.getOrNull(i)
+            program.setFloatsUniform("uPlane$i", floatArrayOf(plane?.x ?: 0f, plane?.y ?: 0f, plane?.limit ?: 1f))
+        }
+        program.setFloatsUniform("uMask", floatArrayOf(controls.x, controls.y, controls.width / 2f, controls.height / 2f))
+        program.setIntUniform("uShape", if (mask) controls.mask.ordinal else -1)
+        program.setFloatUniform("uFeather", controls.feather)
+        program.setIntUniform("uOvalTurned", if (controls.ovalTurned) 1 else 0)
+        program.setFloatUniform("uOpacity", if (mask) controls.opacity else 1f)
+        program.setIntUniform("uInvert", if (mask && controls.invert) 1 else 0)
+        program.setIntUniform("uBlend", if (mask) controls.blend.ordinal else 0)
+        program.setFloatsUniform("uViewport", floatArrayOf(viewport.left, viewport.top, viewport.right, viewport.bottom))
+        program.setFloatsUniform("uPlacement", floatArrayOf(placement.width, placement.height, placement.x, placement.y))
+        program.bindAttributesAndUniforms()
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    override fun close() = program.delete()
 }
 
 @OptIn(UnstableApi::class)
@@ -159,20 +231,7 @@ internal class VideoLayerEffect(
 ) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
         object : BaseGlShaderProgram(useHdr, 1) {
-            private val program = GlProgram(LAYER_VERTEX, LAYER_FRAGMENT).apply {
-                setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
-                setFloatsUniform("uZone", floatArrayOf(zone.left, zone.top, zone.right, zone.bottom))
-                for (i in 0..1) {
-                    val plane = zone.planes.getOrNull(i)
-                    setFloatsUniform("uPlane$i", floatArrayOf(plane?.x ?: 0f, plane?.y ?: 0f, plane?.limit ?: 1f))
-                }
-                setFloatsUniform("uMask", floatArrayOf(controls.x, controls.y, controls.width / 2f, controls.height / 2f))
-                setIntUniform("uShape", if (controls.layout == null) controls.mask.ordinal else -1)
-                setFloatUniform("uFeather", controls.feather)
-                setFloatUniform("uOpacity", if (controls.layout == null) controls.opacity else 1f)
-                setIntUniform("uInvert", if (controls.invert && controls.layout == null) 1 else 0)
-                setIntUniform("uBlend", if (controls.layout == null) controls.blend.ordinal else 0)
-            }
+            private val painter = LayerPainter()
             private var decoder: LayerDecoder? = null
             private var colourPass: LayerColourPass? = null
             private var firstTime = Long.MIN_VALUE
@@ -185,40 +244,251 @@ internal class VideoLayerEffect(
 
             override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
                 if (firstTime == Long.MIN_VALUE) firstTime = presentationTimeUs
-                val startUs = layer.fromMs * 1_000L
-                val source = decoder ?: LayerDecoder().also { decoder = it; it.start(movie, startUs) }
-                val ready = source.frameAt(startUs + (presentationTimeUs - firstTime).coerceAtLeast(0L))
-                check(ready) { "Video layer produced no frame" }
-                val toFrame = layerViewport(controls, zone, aspect)
-                val placement = layer.framing.placement(source.aspect,
-                    aspect * (toFrame.right - toFrame.left) / (toFrame.bottom - toFrame.top),
-                    FrameFit.FILL, cover = true)
+                val target = layer.fromMs * 1_000L + (presentationTimeUs - firstTime).coerceAtLeast(0L)
+                val source = decoder ?: LayerDecoder().also { decoder = it; it.start(movie, target) }
+                check(source.frameAt(target)) { "Video layer produced no frame" }
                 val graded = if (colour.isEmpty()) null else {
                     val pass = colourPass ?: LayerColourPass(source, colour, colourMaxSide, useHdr).also { colourPass = it }
-                    pass.draw(source, startUs + (presentationTimeUs - firstTime).coerceAtLeast(0L))
+                    pass.draw(source, target)
                 }
-                program.use()
-                program.setSamplerTexIdUniform("uBase", inputTexId, 0)
-                program.setSamplerTexIdUniform("uLayer", source.texture, 1)
-                program.setSamplerTexIdUniform("uGraded", graded ?: inputTexId, 2)
-                program.setIntUniform("uUseGrade", if (graded != null) 1 else 0)
-                program.setFloatsUniform("uTransform", source.matrix)
-                program.setFloatUniform("uAspect", aspect)
-                program.setIntUniform("uRotation", source.rotation / 90)
-                program.setFloatsUniform("uViewport", floatArrayOf(toFrame.left, toFrame.top, toFrame.right, toFrame.bottom))
-                program.setFloatsUniform("uPlacement", floatArrayOf(placement.width, placement.height, placement.x, placement.y))
-                program.bindAttributesAndUniforms()
-                GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                painter.draw(inputTexId, source, graded, layer, controls, zone, aspect)
             }
 
             override fun release() {
                 try { super.release() } finally {
                     try { decoder?.close() } finally {
-                        try { colourPass?.close() } finally { program.delete() }
+                        try { colourPass?.close() } finally { painter.close() }
                     }
                 }
             }
         }
+}
+
+internal data class LiveLayerPicture(val layer: VideoLayer, val style: VideoLayers, val zone: VideoZone,
+                                     val movie: LayerMovie, val colour: List<ColorStep>)
+
+internal data class LiveLayerWindow(val startUs: Long, val pictures: List<LiveLayerPicture?>)
+
+/** A secondary decoder never opens a file or waits for a new frame on the GL thread. */
+@OptIn(UnstableApi::class)
+private class LiveLayerInput(private val movie: LayerMovie, private val colour: List<ColorStep>,
+                             private val maxSide: Int, private val useHdr: Boolean) : AutoCloseable {
+    val decoder = LayerDecoder()
+    private val worker = HandlerThread("LiveLayerDecode").apply { start() }
+    private val handler = Handler(worker.looper)
+    private val running = AtomicBoolean(false)
+    private val waitingForImage = AtomicBoolean(false)
+    @Volatile private var closed = false
+    @Volatile private var error: Exception? = null
+    private var lastTarget: Long? = null
+    private var pass: LayerColourPass? = null
+    private var hasImage = false
+    private var graded: Int? = null
+
+    fun showAt(target: Long): Boolean {
+        error?.let { throw VideoFrameProcessingException.from(it) }
+        if (decoder.receiveFrame()) {
+            waitingForImage.set(false)
+            hasImage = true
+            if (colour.isNotEmpty()) {
+                val current = pass ?: LayerColourPass(decoder, colour, maxSide, useHdr).also { pass = it }
+                graded = current.draw(decoder, target)
+            }
+        }
+        if (!waitingForImage.get() && running.compareAndSet(false, true)) handler.post {
+            try {
+                if (!closed) {
+                    val last = lastTarget
+                    if (last == null) decoder.start(movie, target)
+                    else if (target + 10_000L < last || target - last > 650_000L) decoder.seek(target)
+                    lastTarget = target
+                    waitingForImage.set(true)
+                    if (!decoder.submitFrame(target, 80L)) waitingForImage.set(false)
+                }
+            } catch (failure: Exception) {
+                error = failure
+            } finally {
+                running.set(false)
+            }
+        }
+        return hasImage
+    }
+
+    fun gradedTexture(): Int? = graded
+
+    /** Without a GL context: the textures die with their context, the codec and threads must not. */
+    fun closeMedia() {
+        closed = true
+        handler.post {
+            try { runCatching(decoder::closeMedia) } finally { worker.quitSafely() }
+        }
+    }
+
+    override fun close() {
+        try { pass?.close() } finally {
+            try { decoder.closeTexture() } finally { closeMedia() }
+        }
+    }
+}
+
+/**
+ * One composition-wide pass keeps the same synchronized angle open across cuts of the base track.
+ *
+ * The frame processor rebuilds its whole shader chain whenever the next base item has other effects (another file's
+ * colour, another canvas) — on every multicam cut. The upper decoders are therefore parked in the effect, not owned
+ * by the shader program: the rebuilt program adopts them in the same GL context instead of reopening each codec and
+ * decoding from a key frame again (that cost ~600 ms without new frames at every cut).
+ */
+@OptIn(UnstableApi::class)
+internal class LiveCompositionLayers(private val windows: List<LiveLayerWindow>,
+                                     private val trace: (String) -> Unit = {}) : GlEffect {
+    private val starts = windows.map { it.startUs }.toLongArray()
+    private val lock = Any()
+    private var parked: MutableMap<Int, Pair<LayerMovie, LiveLayerInput>>? = null
+    private var parkedContext: EGLContext? = null
+    private var disposed = false
+    /** Shader chain rebuilds that kept the open decoders. */
+    val adopted = java.util.concurrent.atomic.AtomicInteger()
+
+    private fun adopt(): MutableMap<Int, Pair<LayerMovie, LiveLayerInput>> {
+        val current = EGL14.eglGetCurrentContext()
+        val (inputs, context) = synchronized(lock) { (parked to parkedContext).also { parked = null; parkedContext = null } }
+        if (inputs == null) return mutableMapOf()
+        if (context == current) {
+            adopted.incrementAndGet()
+            return inputs
+        }
+        inputs.values.forEach { it.second.closeMedia() }
+        return mutableMapOf()
+    }
+
+    private fun park(inputs: MutableMap<Int, Pair<LayerMovie, LiveLayerInput>>) {
+        if (inputs.isEmpty()) return
+        val context = EGL14.eglGetCurrentContext()
+        var gone = false
+        val replaced = synchronized(lock) {
+            if (disposed) { gone = true; null } else parked.also { parked = inputs; parkedContext = context }
+        }
+        if (gone) inputs.values.forEach { it.second.close() }
+        replaced?.values?.forEach { it.second.close() }
+    }
+
+    /** The player is gone: stop the codecs nobody adopted. */
+    fun dispose() {
+        val left = synchronized(lock) {
+            disposed = true
+            parked.also { parked = null; parkedContext = null }
+        }
+        left?.values?.forEach { it.second.closeMedia() }
+    }
+
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
+        object : BaseGlShaderProgram(useHdr, 1) {
+            private val painter = LayerPainter()
+            private val copy = GlProgram(LAYER_VERTEX, COPY_FRAGMENT).apply {
+                setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
+            }
+            private val inputs = adopt()
+            private var buffers: LayerTargets? = null
+            private var width = 1
+            private var height = 1
+
+            override fun configure(inputWidth: Int, inputHeight: Int): Size {
+                width = inputWidth
+                height = inputHeight
+                return Size(width, height)
+            }
+
+            private var lastDrawAt = 0L
+            private var lastDrawUs = Long.MIN_VALUE
+            init { trace("слои: цепочка эффектов пересобрана") }
+
+            override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+                val began = SystemClock.elapsedRealtime()
+                if (lastDrawAt != 0L && began - lastDrawAt > 150L)
+                    trace("слои: вход стоял ${began - lastDrawAt} мс, кадр ${lastDrawUs / 1000}→${presentationTimeUs / 1000} мс")
+                lastDrawAt = began
+                lastDrawUs = presentationTimeUs
+                drawLayers(inputTexId, presentationTimeUs)
+                val spent = SystemClock.elapsedRealtime() - began
+                if (spent > 40L) trace("слои: кадр ${presentationTimeUs / 1000} мс рисовался $spent мс")
+            }
+
+            private fun drawLayers(inputTexId: Int, presentationTimeUs: Long) {
+                val found = starts.binarySearch(presentationTimeUs)
+                val index = if (found >= 0) found else -found - 2
+                val window = windows.getOrNull(index)
+                val pictures = window?.pictures.orEmpty()
+                val expired = inputs.keys.filter { slot -> pictures.getOrNull(slot)?.movie !== inputs[slot]?.first }
+                expired.forEach { inputs.remove(it)?.second?.close() }
+                val ready = pictures.mapIndexedNotNull { slot, picture ->
+                    if (picture == null) return@mapIndexedNotNull null
+                    val input = inputs.getOrPut(slot) {
+                        picture.movie to LiveLayerInput(picture.movie, picture.colour, maxOf(width, height), useHdr)
+                    }.second
+                    val target = picture.layer.fromMs * 1_000L + (presentationTimeUs - starts[index]).coerceAtLeast(0L)
+                    if (input.showAt(target)) picture to input else null
+                }
+                val aspect = width.toFloat() / height
+                if (ready.isEmpty()) {
+                    copy.use()
+                    copy.setSamplerTexIdUniform("uPicture", inputTexId, 0)
+                    copy.bindAttributesAndUniforms()
+                    GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                    return
+                }
+                if (ready.size == 1) {
+                    val (picture, input) = ready.single()
+                    painter.draw(inputTexId, input.decoder, input.gradedTexture(), picture.layer, picture.style, picture.zone, aspect)
+                    return
+                }
+                val targets = buffers ?: LayerTargets(width, height, useHdr).also { buffers = it }
+                targets.draw(inputTexId, ready.size) { texture, pass ->
+                    val (picture, input) = ready[pass]
+                    painter.draw(texture, input.decoder, input.gradedTexture(), picture.layer, picture.style, picture.zone, aspect)
+                }
+            }
+
+            override fun release() {
+                try { super.release() } finally {
+                    park(inputs)
+                    buffers?.close()
+                    copy.delete()
+                    painter.close()
+                }
+            }
+        }
+}
+
+@OptIn(UnstableApi::class)
+private class LayerTargets(width: Int, height: Int, hdr: Boolean) : AutoCloseable {
+    private val framebuffer = IntArray(1)
+    private val textures = IntArray(2) { GlUtil.createTexture(width, height, hdr) }
+    private val targets = try {
+        GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, framebuffer, 0)
+        IntArray(2) { GlUtil.createFboForTexture(textures[it]) }
+    } finally {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, framebuffer[0])
+    }
+
+    fun draw(input: Int, count: Int, drawLayer: (Int, Int) -> Unit) {
+        GLES20.glGetIntegerv(GLES20.GL_FRAMEBUFFER_BINDING, framebuffer, 0)
+        var texture = input
+        try {
+            for (pass in 0 until count) {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, if (pass == count - 1) framebuffer[0] else targets[pass % 2])
+                drawLayer(texture, pass)
+                texture = textures[pass % 2]
+            }
+        } finally {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, framebuffer[0])
+        }
+    }
+
+    override fun close() {
+        GLES20.glDeleteFramebuffers(targets.size, targets, 0)
+        GLES20.glDeleteTextures(textures.size, textures, 0)
+    }
 }
 
 /** Run the same colour steps as the base video before blending this source into its zone. */
@@ -287,15 +557,11 @@ private class LayerColourPass(source: LayerDecoder, private val steps: List<Colo
     }
 }
 
-internal fun layerViewport(controls: VideoLayers, zone: VideoZone, aspect: Float): VideoZone {
+internal fun layerViewport(controls: VideoLayers, zone: VideoZone): VideoZone {
     if (controls.layout != null) return zone
     if (controls.invert || controls.mask in listOf(VideoMask.HORIZONTAL, VideoMask.VERTICAL, VideoMask.DIAGONAL)) return zone
-    var halfX = controls.width / 2f
-    var halfY = controls.height / 2f
-    if (controls.mask == VideoMask.CIRCLE) {
-        halfX = min(halfX, halfY / aspect)
-        halfY = halfX * aspect
-    }
+    val halfX = controls.width / 2f
+    val halfY = controls.height / 2f
     return VideoZone(controls.x - halfX, controls.y - halfY, controls.x + halfX, controls.y + halfY)
 }
 
@@ -303,6 +569,13 @@ private const val LAYER_VERTEX = """#version 100
 attribute vec4 aFramePosition;
 varying vec2 vUV;
 void main() { gl_Position = aFramePosition; vUV = aFramePosition.xy * 0.5 + 0.5; }
+"""
+
+private const val COPY_FRAGMENT = """#version 100
+precision mediump float;
+uniform sampler2D uPicture;
+varying vec2 vUV;
+void main() { gl_FragColor = texture2D(uPicture, vUV); }
 """
 
 private const val STEP_VERTEX = """#version 100
@@ -344,39 +617,10 @@ uniform mat4 uTransform;
 uniform vec4 uZone, uViewport, uPlacement, uMask;
 uniform vec3 uPlane0, uPlane1;
 uniform float uFeather, uOpacity, uAspect;
-uniform int uShape, uInvert, uBlend, uRotation, uUseGrade;
+uniform int uShape, uInvert, uBlend, uRotation, uUseGrade, uOvalTurned;
 varying vec2 vUV;
 $ROTATE_SOURCE
-float maskDistance(vec2 p) {
-  vec2 q = p - uMask.xy;
-  vec2 a = max(uMask.zw, vec2(0.001));
-  if (uShape == 5) return q.y;
-  if (uShape == 6) return q.x * uAspect;
-  if (uShape == 7) return (q.x - q.y) * 0.707;
-  if (uShape == 0) return length(vec2(q.x * uAspect, q.y)) - min(a.x * uAspect, a.y);
-  vec2 n = q / a;
-  if (uShape == 1) return (length(n) - 1.0) * min(a.x, a.y);
-  if (uShape == 4) return (abs(n.x) + abs(n.y) - 1.0) * min(a.x, a.y);
-  if (uShape == 8) {
-    vec2 h = vec2(n.x, -n.y + 0.15);
-    float r = dot(h, h) - 0.74;
-    return (r * r * r - h.x * h.x * h.y * h.y * h.y) * min(a.x, a.y);
-  }
-  if (uShape == 9) {
-    float angle = atan(n.x, -n.y);
-    float stepAngle = 0.62831853;
-    float spoke = floor(angle / stepAngle);
-    float f = angle / stepAngle - spoke;
-    float a0 = mix(1.0, 0.48, mod(spoke, 2.0));
-    float a1 = 1.48 - a0;
-    float radius = a0 * a1 * sin(stepAngle) /
-      max(0.001, a1 * sin((1.0 - f) * stepAngle) + a0 * sin(f * stepAngle));
-    return (length(n) - radius) * min(a.x, a.y);
-  }
-  float radius = uShape == 3 ? min(a.x, a.y) * 0.32 : 0.0;
-  vec2 d = abs(q) - a + radius;
-  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
-}
+$MASK_DISTANCE_GLSL
 void main() {
   vec4 base = texture2D(uBase, vUV);
   vec2 p = vec2(vUV.x, 1.0 - vUV.y);

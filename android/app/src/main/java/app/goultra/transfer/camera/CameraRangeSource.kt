@@ -27,6 +27,8 @@ class CameraRangeSource(
 
     override fun getSize() = size
 
+    internal fun fork() = CameraRangeSource(link, uri, size, block, keep, strict)
+
     override fun readAt(position: Long, buffer: ByteArray, offset: Int, length: Int): Int {
         if (position >= size) return -1
         val index = position / block

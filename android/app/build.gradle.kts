@@ -1,4 +1,4 @@
-import org.gradle.api.file.DirectoryProperty
+﻿import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.OutputDirectory
@@ -49,7 +49,7 @@ android {
         applicationId = "app.goultra.transfer"
         minSdk = 29 // WifiNetworkSpecifier, MediaStore without storage permission
         targetSdk = 35
-        versionCode = 97
+        versionCode = 112
         versionName = "1.0.0"
     }
 

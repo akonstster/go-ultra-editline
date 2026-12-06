@@ -64,6 +64,7 @@ import app.goultra.transfer.camera.VideoLayout
 import kotlinx.coroutines.launch
 import app.goultra.transfer.camera.AudioLane
 import app.goultra.transfer.camera.MulticamGroup
+import app.goultra.transfer.camera.Multicam
 import app.goultra.transfer.camera.MulticamCutaway
 import app.goultra.transfer.camera.ProjectTextCue
 import app.goultra.transfer.camera.TextCueKind
@@ -78,6 +79,30 @@ import app.goultra.transfer.camera.TrackAudio
 private data class FramingEdit(val index: Int, val clip: ProjectClip, val draft: ClipFraming = clip.framing)
 private data class LayoutEdit(val index: Int, val clip: ProjectClip, val at: Long, val initial: VideoLayers?,
                               val section: LongRange? = null, val layout: Boolean = true, val zone: Int = 0)
+
+internal fun videoDraftFrame(at: Long, base: ProjectClip?, offset: Long, overlays: List<ProjectVideoOverlay>,
+                             draft: VideoDragDraft): ProjectClip {
+    val selected = (draft as? VideoDragDraft.Zone)?.takeIf {
+        at in it.source.startMs until (it.source.startMs + it.source.parent.durationMs)
+    }
+    val original = selected?.source?.parent ?: base ?: ProjectClip(Multicam.GAP_FILE, 0, 1, role = ProjectClip.Role.STILL)
+    val delta = if (selected == null) offset else at - selected.source.startMs
+    val layout = original.videoLayers?.let { style ->
+        val changed = if (selected == null) style else style.copy(extra = style.extra.mapIndexed { index, layer ->
+            if (index == selected.source.zone - 1) selected.layer else layer
+        })
+        val shifted = changed.shifted(delta)
+        if (shifted.layout == null) shifted else shifted.copy(extra = shifted.extra.map { layer ->
+            layer?.takeIf { it.delayMs == 0L && (it.sourceEndMs == null || it.fromMs < it.sourceEndMs) }
+        })
+    }
+    val moved = (draft as? VideoDragDraft.Overlay)?.clip
+    val stack = overlays.map { stored -> moved?.takeIf { it.id == stored.id } ?: stored }
+        .filter { at in it.startMs until it.endMs }
+        .map { it.layers.shifted(at - it.startMs) }
+    val from = if (original.role == ProjectClip.Role.STILL) 0L else original.fromMs + delta
+    return original.copy(fromMs = from, toMs = from + 1, videoLayers = layout, overlayStack = stack)
+}
 
 
 /**
@@ -152,6 +177,12 @@ fun ProjectScreen(vm: CameraController, p: Project) {
     val editingAngles = angleProject != null
     val viewProject = angleProject ?: p
     val origin = entry?.let(p::masterFor)?.startMs ?: 0L
+    val videoDraft = remember(p.id, entry?.id) { mutableStateOf<VideoDragDraft?>(null) }
+    val videoDragging by remember(videoDraft) { derivedStateOf { videoDraft.value != null } }
+    val draftBase = remember(videoDragging, viewProject.clips, viewProject.multicamGroups, viewProject.audioClips) {
+        if (videoDragging) viewProject.copy(videoOverlays = emptyList()).renderedClips() else emptyList()
+    }
+    val draftStarts = remember(draftBase) { startsOf(draftBase) }
     val captions = remember(p, entry?.id) { p.positionedText(entry?.id) }
     var captionTools by remember(p.id, entry?.id) { mutableStateOf(false) }
     var autoCaptions by remember(p.id, entry?.id) { mutableStateOf(false) }
@@ -224,9 +255,12 @@ fun ProjectScreen(vm: CameraController, p: Project) {
     }
     val previewLooks = if (AppPrefs.projectPreviewColour) vm.lookKeys else emptyMap()
     val videoDialog = compositionEdit != null || videoTools || addingOverlayAt != null || addingOverlay || editingOverlay != null
-    LaunchedEffect(p.id, clockPlaying, editorOpen, configuringMulticam, addingMedia, cutawayAt, previewClips, origin, vm.conn, previewLooks, frame, p.backgroundColour, videoDialog) {
+    var compositionFallback by remember(p.id, entry?.id) { mutableStateOf(false) }
+    val fallbackRegion = if (compositionFallback && !clockPlaying) (clockMs - origin).coerceAtLeast(0L) / 8_000L else null
+    LaunchedEffect(p.id, clockPlaying, editorOpen, configuringMulticam, addingMedia, cutawayAt, previewClips, origin, vm.conn, previewLooks, frame, p.backgroundColour, videoDialog, compositionFallback, fallbackRegion) {
         vm.prepareProjectProxies(viewProject.copy(clips = previewClips, frame = frame), (clockMs - origin).coerceAtLeast(0L),
-            paused = !clockPlaying && !editorOpen && !configuringMulticam && !addingMedia && cutawayAt == null && !videoDialog)
+            paused = !clockPlaying && !editorOpen && !configuringMulticam && !addingMedia && cutawayAt == null && !videoDialog,
+            renderEffects = compositionFallback || previewClips.none { it.hasCompositing })
     }
     DisposableEffect(p.id) {
         onDispose { vm.stopProjectProxies() }
@@ -536,6 +570,15 @@ fun ProjectScreen(vm: CameraController, p: Project) {
                     editorOpen = editorOpen || showVariants || videoDialog || framingEdit != null || choosingAudio || configuringMulticam || addingMedia || cutawayAt != null ||
                         syncingMulticam != null || captionDraft != null || autoCaptions,
                     keepProjectTime = p.multicamGroups.isNotEmpty() || viewProject.videoOverlays.isNotEmpty(),
+                    onLiveFallback = { compositionFallback = it },
+                    draftVideoFrame = if (videoDragging) ({ at ->
+                        videoDraft.value?.let { draft ->
+                            val index = draftStarts.indexOfLast { it <= at }
+                            val base = draftBase.getOrNull(index)?.takeIf { at < draftStarts[index] + it.durationMs }
+                            videoDraftFrame(at, base, if (base == null) 0L else at - draftStarts[index],
+                                viewProject.videoOverlays, draft)
+                        }
+                    }) else null,
                 )
             }
             framingEdit?.let { editing ->
@@ -633,6 +676,11 @@ fun ProjectScreen(vm: CameraController, p: Project) {
                             seekTo = at
                         },
                         onOverlayEdited = { overlay -> editingOverlay = overlay to (seekTo ?: clockMs) },
+                        onOverlayDragFocus = { overlay ->
+                            selectedCaption = null
+                            selectedOverlayId = overlay.id
+                        },
+                        onVideoDraft = { videoDraft.value = it },
                         onSplitSourceEdited = { source, at ->
                             selectedCaption = null
                             selectedOverlayId = null

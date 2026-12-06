@@ -131,6 +131,7 @@ data class VideoLayers(
     val baseFraming: ClipFraming = ClipFraming(FrameFit.FILL),
     val baseMuted: Boolean? = null,
     val baseVolume: Double = 1.0,
+    val ovalTurned: Boolean = false,
 ) {
     val extraSlots: Int get() = (layout?.slots ?: 2) - 1
     fun zones(): List<VideoZone> = (layout ?: VideoLayout.FULL).zones(x.coerceIn(0.15f, 0.85f), y.coerceIn(0.15f, 0.85f))
@@ -163,6 +164,7 @@ data class VideoLayers(
         put("blend", blend.name).put("base", baseFraming.toJson())
         baseMuted?.let { put("baseMuted", it) }
         if (baseVolume != 1.0) put("baseVolume", baseVolume)
+        if (ovalTurned) put("ovalTurned", true)
     }
 
     companion object {
@@ -180,6 +182,7 @@ data class VideoLayers(
                 ClipFraming.decode(o.optJSONObject("base")),
                 o.optBoolean("baseMuted").takeIf { o.has("baseMuted") },
                 o.optDouble("baseVolume", 1.0).takeIf(Double::isFinite)?.coerceIn(0.0, 1.0) ?: 1.0,
+                o.optBoolean("ovalTurned"),
             )
         }
     }
