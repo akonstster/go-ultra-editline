@@ -28,6 +28,9 @@ abstract class GenerateBuildInfo : DefaultTask() {
     @get:InputFile
     abstract val helpPage: RegularFileProperty
 
+    @get:InputFile
+    abstract val englishHelpPage: RegularFileProperty
+
     @TaskAction
     fun generate() {
         val directory = outputDir.get().asFile
@@ -35,6 +38,7 @@ abstract class GenerateBuildInfo : DefaultTask() {
         directory.resolve("build-info.txt").writeText(System.currentTimeMillis().toString())
         projectLicense.get().asFile.copyTo(directory.resolve("LICENSE.txt"), overwrite = true)
         helpPage.get().asFile.copyTo(directory.resolve("help.html"), overwrite = true)
+        englishHelpPage.get().asFile.copyTo(directory.resolve("help.en.html"), overwrite = true)
     }
 }
 
@@ -53,7 +57,7 @@ android {
         applicationId = "app.goultra.transfer"
         minSdk = 29 // WifiNetworkSpecifier, MediaStore without storage permission
         targetSdk = 35
-        versionCode = 130
+        versionCode = 132
         versionName = "1.0.1"
     }
 
@@ -102,6 +106,7 @@ androidComponents {
             outputDir.set(layout.buildDirectory.dir("generated/build-info/${variant.name}"))
             projectLicense.set(rootProject.layout.projectDirectory.file("../LICENSE"))
             helpPage.set(rootProject.layout.projectDirectory.file("../docs/help.html"))
+            englishHelpPage.set(rootProject.layout.projectDirectory.file("../docs/help.en.html"))
             outputs.upToDateWhen { false }
         }
         variant.sources.assets?.addGeneratedSourceDirectory(task, GenerateBuildInfo::outputDir)

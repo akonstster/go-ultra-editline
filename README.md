@@ -152,7 +152,7 @@ Open **Projects** to edit local video, photos and audio on Android. Camera conne
 - **Longer edits.** Trim and split footage, arrange several audio clips with fades and crossfades, and undo or redo changes from History. A multicam group can move with its reference audio inside a larger project.
 
 See the [project website](https://akonstster.github.io/go-ultra-editline/) for examples and the [1.0.1 release notes](../../releases/tag/v1.0.1) for the latest changes.
-The [user guide in Russian](https://akonstster.github.io/go-ultra-editline/help.html) is also available offline from **⋮ → Help**. To update both copies, edit [the Markdown source](docs/USER-GUIDE.ru.md), install `markdown-it-py==3.0.0`, then run `python docs/render_help.py`.
+The user guide is available in [English](https://akonstster.github.io/go-ultra-editline/help.en.html) and [Russian](https://akonstster.github.io/go-ultra-editline/help.html), and offline from **⋮ → Help**. To update it, edit the [English Markdown](docs/USER-GUIDE.en.md) and [Russian Markdown](docs/USER-GUIDE.ru.md), install `markdown-it-py==3.0.0`, then run `python docs/render_help.py`.
 
 ## Requirements
 

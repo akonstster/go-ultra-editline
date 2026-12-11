@@ -29,7 +29,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
-private const val HELP_BASE_URL = "https://appassets.androidplatform.net/help.html"
+private const val HELP_BASE_URL = "https://appassets.androidplatform.net/"
+private const val RUSSIAN_HELP = "help.html"
+private const val ENGLISH_HELP = "help.en.html"
 private const val HELP_SITE_HOST = "akonstster.github.io"
 private const val HELP_SITE_PATH = "/go-ultra-editline/"
 
@@ -39,9 +41,12 @@ internal fun HelpDialog(onClose: () -> Unit) {
     val context = LocalContext.current
     val surface = MaterialTheme.colorScheme.surface
     val theme = if (surface.luminance() < 0.5f) "dark" else "light"
-    val html = remember(context, theme) {
-        context.assets.open("help.html").bufferedReader(Charsets.UTF_8).use { it.readText() }
+    val initialPage = if (AppPrefs.languageTag == "ru") RUSSIAN_HELP else ENGLISH_HELP
+    fun openHelp(view: WebView, page: String) {
+        val html = context.assets.open(page).bufferedReader(Charsets.UTF_8).use { it.readText() }
             .replace("data-theme=\"system\"", "data-theme=\"$theme\"")
+        val url = HELP_BASE_URL + page
+        view.loadDataWithBaseURL(url, html, "text/html", "UTF-8", url)
     }
     var webView by remember { mutableStateOf<WebView?>(null) }
     val back = {
@@ -71,7 +76,12 @@ internal fun HelpDialog(onClose: () -> Unit) {
                                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                                     if (!request.isForMainFrame) return true
                                     val uri = request.url
-                                    if (uri.toString().substringBefore('#') == HELP_BASE_URL) return false
+                                    val target = uri.toString().substringBefore('#')
+                                    if (target == HELP_BASE_URL + RUSSIAN_HELP || target == HELP_BASE_URL + ENGLISH_HELP) {
+                                        if (view.url?.substringBefore('#') == target) return false
+                                        openHelp(view, target.removePrefix(HELP_BASE_URL))
+                                        return true
+                                    }
                                     if (uri.scheme == "https" && uri.host == HELP_SITE_HOST && uri.path == HELP_SITE_PATH) {
                                         runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
                                     }
@@ -79,7 +89,7 @@ internal fun HelpDialog(onClose: () -> Unit) {
                                 }
                             }
                             webView = this
-                            loadDataWithBaseURL(HELP_BASE_URL, html, "text/html", "UTF-8", HELP_BASE_URL)
+                            openHelp(this, initialPage)
                         }
                     },
                     onRelease = { view ->
