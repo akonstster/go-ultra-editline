@@ -806,8 +806,6 @@ class CameraController(private val app: Application) {
         }
         // The card's state and sizes come by themselves (8198/8290), and a refused capture says why (8201).
         session.onStorage = { event -> scope.launch { onStorageEvent(event) } }
-        // A newer build in our own GitHub channel: once a day, silently — the camera's Wi-Fi has no internet.
-        scope.launch { delay(3_000); checkUpdate() }
         session.onLost = {
             scope.launch {
                 if (conn == ConnState.Connected) {
@@ -2109,51 +2107,59 @@ class CameraController(private val app: Application) {
         log("файл «$name» есть в списке камеры, но на карте его нет")
     }
 
-    /** True while the GitHub check runs (the menu item must not stack them). */
-    private var updateBusy = false
+    /** Manual and automatic checks share an in-flight request. */
+    private var updateRequest: Deferred<List<UpdateInfo>?>? = null
+    private var automaticUpdateJob: Job? = null
 
-    /**
-     * Looks for a newer build of this app's own channel on GitHub ([UpdateCheck]): automatically once a day (silent
-     * on failure — the app is often on the camera's Wi-Fi, which has no internet), or by hand from ⋮ → «Проверить
-     * обновление», which always answers: a dialog on a find, a message on «nothing new» or «no internet».
-     */
-    fun checkUpdate(manual: Boolean = false) {
-        if (updateBusy) return
-        val prefs = app.getSharedPreferences("update", 0)
-        if (!manual && System.currentTimeMillis() - prefs.getLong("checked_at", 0L) < 24 * 3_600_000L) return
-        updateBusy = true
-        if (manual) message = tr("Проверяю обновление…", "Checking for updates…")
-        scope.launch {
-            try {
-                val releases = UpdateCheck.fetch()
-                if (releases == null) {
-                    // Nothing was read (no route to GitHub — the camera's Wi-Fi has no internet): the day is not
-                    // burned, the next start tries again.
-                    if (manual) message = tr(
-                        "Не удалось проверить обновление — нужен интернет.",
-                        "Couldn't check for updates — the internet is needed.",
-                    )
-                    return@launch
-                }
-                prefs.edit().putLong("checked_at", System.currentTimeMillis()).apply()
-                val found = UpdateCheck.best(releases, appVersion, UpdateCheck.isAlpha(appVersion))
-                when {
-                    found == null -> if (manual) message = tr(
-                        "Обновлений нет — у вас последняя версия.",
-                        "No updates — you're on the latest version.",
-                    )
-                    // «Не напоминать» about this version: only a manual check shows it again.
-                    !manual && found.tag == prefs.getString("skip", null) -> Unit
-                    else -> update = found
-                }
-            } finally {
-                updateBusy = false
-            }
-        }
+    /** A manual check bypasses the schedule and the reminder preferences. */
+    fun checkUpdate() {
+        scope.launch { checkForUpdate(manual = true) }
     }
 
-    /** «Позже»: hide the dialog (the next daily check may bring it back). */
+    /** Returns false if GitHub could not be reached, so the startup check can retry. */
+    private suspend fun checkForUpdate(manual: Boolean = false): Boolean {
+        val prefs = app.getSharedPreferences("update", 0)
+        if (manual) message = tr("Проверяю обновление…", "Checking for updates…")
+        val request = updateRequest ?: scope.async { UpdateCheck.fetch() }.also { updateRequest = it }
+        val releases = try {
+            request.await()
+        } finally {
+            if (updateRequest === request && request.isCompleted) updateRequest = null
+        }
+        if (releases == null) {
+            if (manual) message = tr(
+                "Не удалось проверить обновление — нужен интернет.",
+                "Couldn't check for updates — the internet is needed.",
+            )
+            return false
+        }
+        val current = appVersion
+        val found = UpdateCheck.best(releases, current, UpdateCheck.isAlpha(current))
+        when {
+            found == null -> if (manual) message = tr(
+                "Обновлений нет — у вас последняя версия.",
+                "No updates — you're on the latest version.",
+            )
+            !manual && !UpdateCheck.shouldOfferAutomatically(
+                found.tag,
+                skippedTag = prefs.getString("skip", null),
+                deferredTag = prefs.getString("deferred_tag", null),
+                deferredUntil = prefs.getLong("deferred_until", 0L),
+                now = System.currentTimeMillis(),
+            ) -> Unit
+            else -> update = found
+        }
+        return true
+    }
+
+    /** «Позже»: defer this version for a day. */
     fun dismissUpdate() {
+        update?.let { info ->
+            app.getSharedPreferences("update", 0).edit()
+                .putString("deferred_tag", info.tag)
+                .putLong("deferred_until", System.currentTimeMillis() + 24 * 3_600_000L)
+                .apply()
+        }
         update = null
     }
 
@@ -2580,6 +2586,14 @@ class CameraController(private val app: Application) {
     /** Back in the foreground: reconnect if the background timer dropped the connection. */
     fun onForeground() {
         uiShown = true
+        if (automaticUpdateJob == null) {
+            automaticUpdateJob = scope.launch {
+                UpdateCheck.runAutomaticChecks {
+                    snapshotFlow { uiShown }.first { it }
+                    checkForUpdate()
+                }
+            }
+        }
         refreshRadios()
         touch()
         resumeLive()

@@ -1,6 +1,6 @@
 # GO Ultra Editline — User Guide
 
-**Android · version 1.0.1**
+**Android · version 1.0.2**
 
 GO Ultra Editline edits video, photos, and audio on your phone. With an Insta360 GO Ultra connected, it also controls shooting, shows the live view, and reads files from the camera card. Editing requires no account. Speech recognition runs on the phone after you download a Whisper model.
 
@@ -441,7 +441,7 @@ For other cameras use **⋮ → Another camera (alpha)**. Choose a series, join 
 | **Speech recognition cache** | Shows saved results and downloaded models separately. **Clear the recognition cache** removes cached recognition results, keeping the models and captions already added to projects. |
 | **About** | Shows version, build number, type, and build time. |
 | **Help** | Opens this guide offline. Use the language link to switch between English and Russian. |
-| **Check for updates** | Looks for a release. Options include **Download the update**, **Later**, and **Skip this version**. |
+| **Check for updates** | Looks for a release immediately. Automatic checks run at launch and then once an hour while the app is open. **Later** snoozes the reminder for that version for a day. **Skip this version** hides the offer for that release. |
 | **Set up the camera again** | Restarts the connection wizard. |
 | **Send log** | Prepares the app log for Android sharing. |
 | **Diagnostics / Settings self-test** | Debug build tools for checking connection and settings. The self-test requires a connected camera. |

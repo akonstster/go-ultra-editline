@@ -1,6 +1,7 @@
 package app.goultra.transfer.ui
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.net.HttpURLConnection
@@ -55,6 +56,29 @@ object UpdateCheck {
     }
 
     fun isNewer(current: String, candidate: String): Boolean = versionOf(candidate) > versionOf(current)
+
+    /** Each check waits for the foreground. Only the startup check has a retry sequence. */
+    internal suspend fun runAutomaticChecks(
+        wait: suspend (Long) -> Unit = { delay(it) },
+        checkWhenForeground: suspend () -> Boolean,
+    ) {
+        for (pause in listOf(3_000L, 5_000L, 15_000L)) {
+            wait(pause)
+            if (checkWhenForeground()) break
+        }
+        while (true) {
+            wait(3_600_000L)
+            checkWhenForeground()
+        }
+    }
+
+    fun shouldOfferAutomatically(
+        tag: String,
+        skippedTag: String?,
+        deferredTag: String?,
+        deferredUntil: Long,
+        now: Long,
+    ): Boolean = tag != skippedTag && (tag != deferredTag || now >= deferredUntil)
 
     /** The release worth offering to [current], or null when nothing of its channel is newer. */
     fun best(releases: List<UpdateInfo>, current: String, alpha: Boolean): UpdateInfo? =

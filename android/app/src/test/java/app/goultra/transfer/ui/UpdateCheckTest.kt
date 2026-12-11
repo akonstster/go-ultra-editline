@@ -1,5 +1,6 @@
 package app.goultra.transfer.ui
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -13,6 +14,48 @@ import org.junit.Test
 class UpdateCheckTest {
     private fun rel(tag: String, prerelease: Boolean) =
         UpdateInfo(tag, "", "https://github.com/x/y/releases/tag/$tag", null, prerelease)
+
+    @Test
+    fun `automatic reminders are deferred or skipped only for the chosen release`() {
+        assertTrue(UpdateCheck.shouldOfferAutomatically("v1.0.1", null, null, 0, 100))
+        assertFalse(UpdateCheck.shouldOfferAutomatically("v1.0.1", null, "v1.0.1", 200, 100))
+        assertTrue(UpdateCheck.shouldOfferAutomatically("v1.0.1", null, "v1.0.1", 200, 200))
+        assertFalse(UpdateCheck.shouldOfferAutomatically("v1.0.1", "v1.0.1", "v1.0.1", 200, 300))
+        assertTrue(UpdateCheck.shouldOfferAutomatically("v1.0.2", "v1.0.1", "v1.0.1", 200, 100))
+    }
+
+    @Test
+    fun `startup stops retrying after success and hourly checks do not retry`() {
+        assertEquals(
+            listOf(3_000L, 3_600_000L, 3_600_000L),
+            automaticCheckDelays(true, false, false),
+        )
+        assertEquals(
+            listOf(3_000L, 5_000L, 3_600_000L),
+            automaticCheckDelays(false, true, true),
+        )
+        assertEquals(
+            listOf(3_000L, 5_000L, 15_000L, 3_600_000L),
+            automaticCheckDelays(false, false, false, true),
+        )
+    }
+
+    private fun automaticCheckDelays(vararg results: Boolean): List<Long> = runBlocking {
+        val delays = mutableListOf<Long>()
+        var index = 0
+        val finished = IllegalStateException("Test checks finished")
+        val result = runCatching {
+            UpdateCheck.runAutomaticChecks(
+                wait = { pause ->
+                    if (index == results.size) throw finished
+                    delays += pause
+                },
+                checkWhenForeground = { results[index++] },
+            )
+        }
+        assertEquals(finished, result.exceptionOrNull())
+        delays
+    }
 
     @Test
     fun `a stable release beats an alpha of the same line`() {

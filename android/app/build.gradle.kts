@@ -57,8 +57,8 @@ android {
         applicationId = "app.goultra.transfer"
         minSdk = 29 // WifiNetworkSpecifier, MediaStore without storage permission
         targetSdk = 35
-        versionCode = 132
-        versionName = "1.0.1"
+        versionCode = 133
+        versionName = "1.0.2"
     }
 
     signingConfigs {
