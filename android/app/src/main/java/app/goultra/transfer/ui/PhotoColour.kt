@@ -17,14 +17,14 @@ internal const val PHOTO_SAVE_SIDE = 4096
  */
 @OptIn(UnstableApi::class)
 internal class PhotoSteps(look: ColorLook, clipping: Boolean, private val scale: Float) {
-    val matrix = LiveColorMatrix(look.exposure, look.saturation)
+    val matrix = LiveLight(look)
     val sharpen = Sharpen(look.sharpness, look.sharpRadius * scale)
     val film = FilmLook(look)
     val stripes = ClippingStripes().also { it.on = clipping }
     val steps: List<ColorStep> = listOf(matrix, sharpen, film, stripes)
 
     fun set(look: ColorLook) {
-        matrix.set(look.exposure, look.saturation)
+        matrix.set(look)
         sharpen.amount = look.sharpness
         sharpen.radius = look.sharpRadius * scale
         film.set(look)
@@ -48,7 +48,7 @@ internal class PhotoSteps(look: ColorLook, clipping: Boolean, private val scale:
         /** What saving a photo draws: only the steps that change something, no stripes (as a video's save). */
         fun forSaving(look: ColorLook, bitmap: Bitmap): List<ColorStep> {
             val out = mutableListOf<ColorStep>()
-            if (look.exposure != 0f || look.saturation != 1f) out += LiveColorMatrix(look.exposure, look.saturation)
+            if (look.hasLightAdjustments) out += LiveLight(look)
             if (look.sharpness > 0f) out += Sharpen(look.sharpness, look.sharpRadius * scaleFor(bitmap))
             if (look.hasStyle) out += FilmLook(look)
             return out

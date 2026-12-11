@@ -15,6 +15,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -26,7 +29,7 @@ import androidx.compose.ui.graphics.toArgb
  * (grip panel, orange button). [blinking] makes the turquoise status LED pulse — «connecting».
  */
 @Composable
-fun CameraArt(modifier: Modifier = Modifier, withPod: Boolean = true, blinking: Boolean = false) {
+fun CameraArt(modifier: Modifier = Modifier, withPod: Boolean = true, blinking: Boolean = false, sunSweep: Float = -1f) {
     val led = if (blinking) {
         val pulse by rememberInfiniteTransition(label = "led").animateFloat(
             0.25f, 1f, infiniteRepeatable(tween(650), RepeatMode.Reverse), label = "led",
@@ -36,7 +39,7 @@ fun CameraArt(modifier: Modifier = Modifier, withPod: Boolean = true, blinking: 
         1f
     }
     Canvas(modifier.aspectRatio(if (withPod) 1.53f else 1f)) {
-        if (withPod) drawPod(led) else drawModule(Offset.Zero, size.minDimension, led)
+        if (withPod) drawPod(led) else drawModule(Offset.Zero, size.minDimension, led, sunSweep)
     }
 }
 
@@ -91,7 +94,7 @@ private fun DrawScope.drawPod(led: Float) {
 }
 
 /** Camera module of side [s] at [topLeft]: white rounded body, big lens top-right, mic grille, LED. */
-internal fun DrawScope.drawModule(topLeft: Offset, s: Float, led: Float) {
+internal fun DrawScope.drawModule(topLeft: Offset, s: Float, led: Float, sunSweep: Float = -1f) {
     val corner = CornerRadius(s * 0.24f)
     drawRoundRect(
         Brush.linearGradient(listOf(Color.White, Color(0xFFECEDEE)), start = topLeft, end = topLeft + Offset(s, s)),
@@ -100,7 +103,7 @@ internal fun DrawScope.drawModule(topLeft: Offset, s: Float, led: Float) {
         cornerRadius = corner,
     )
     drawRoundRect(Color(0x14000000), topLeft = topLeft, size = Size(s, s), cornerRadius = corner, style = Stroke(s * 0.008f))
-    lens(topLeft + Offset(s * 0.64f, s * 0.36f), s * 0.31f)
+    lens(topLeft + Offset(s * 0.64f, s * 0.36f), s * 0.31f, sunSweep)
     micGrille(topLeft + Offset(s * 0.21f, s * 0.29f), s * 0.07f)
     drawCircle(Color(0xFFDADCDD), radius = s * 0.025f, center = topLeft + Offset(s * 0.21f, s * 0.46f))
     // Status LED with a soft glow.
@@ -115,7 +118,7 @@ internal fun DrawScope.drawModule(topLeft: Offset, s: Float, led: Float) {
     drawRoundRect(Color(0xFF41DCE3).copy(alpha = 0.35f + 0.65f * led), topLeft = ledTopLeft, size = ledSize, cornerRadius = CornerRadius(s * 0.02f))
 }
 
-private fun DrawScope.lens(c: Offset, r: Float) {
+private fun DrawScope.lens(c: Offset, r: Float, sunSweep: Float) {
     drawCircle(Color(0xFF15171A), radius = r, center = c) // outer bezel
     drawCircle(Color(0xFF3A3D42), radius = r * 0.96f, center = c, style = Stroke(r * 0.03f))
     drawCircle(
@@ -131,6 +134,21 @@ private fun DrawScope.lens(c: Offset, r: Float) {
     // Highlights.
     drawCircle(Color(0xCCFFFFFF), radius = r * 0.07f, center = c + Offset(-r * 0.30f, -r * 0.32f))
     drawCircle(Color(0x66FFFFFF), radius = r * 0.035f, center = c + Offset(r * 0.12f, -r * 0.05f))
+    if (sunSweep in 0f..1f) {
+        val strength = kotlin.math.sin(Math.PI * sunSweep).toFloat().coerceIn(0f, 1f)
+        val ray = Offset(r * (sunSweep * 1.64f - 0.82f), r * (0.45f - sunSweep * 0.83f))
+        val light = c + ray
+        val glass = Path().apply { addOval(Rect(c.x - r * 0.80f, c.y - r * 0.80f, c.x + r * 0.80f, c.y + r * 0.80f)) }
+        clipPath(glass) {
+            drawCircle(Brush.radialGradient(listOf(Color(0xFFFFF6D6).copy(alpha = 0.9f * strength),
+                Color(0xFFFFBD75).copy(alpha = 0.35f * strength), Color.Transparent), light, r * 0.56f),
+                radius = r * 0.56f, center = light)
+            val reflection = c - ray * 0.48f
+            drawCircle(Color(0xFF80CAE8).copy(alpha = 0.21f * strength), radius = r * 0.13f, center = reflection)
+            drawCircle(Color(0xFFE5ADFA).copy(alpha = 0.24f * strength), radius = r * 0.068f, center = c - ray * 0.95f)
+            drawCircle(Color(0xFFFFFBEA).copy(alpha = 0.84f * strength), radius = r * 0.034f, center = light)
+        }
+    }
 }
 
 private fun DrawScope.micGrille(c: Offset, r: Float) {

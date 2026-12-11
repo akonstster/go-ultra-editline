@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Editline camera mark without the download badge. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="42dp"
+    android:height="42dp"
+    android:viewportWidth="42"
+    android:viewportHeight="42">
+    <group android:translateX="-31" android:translateY="-31">
+    <!-- camera body -->
+    <path
+        android:fillColor="#F4F6FA"
+        android:pathData="M42,31h20a11,11 0 0 1 11,11v20a11,11 0 0 1 -11,11h-20a11,11 0 0 1 -11,-11v-20a11,11 0 0 1 11,-11z" />
+    <!-- lens ring -->
+    <path
+        android:fillColor="#1B2533"
+        android:pathData="M38,52a14,14 0 1 0 28,0a14,14 0 1 0 -28,0z" />
+    <!-- lens glass -->
+    <path
+        android:fillColor="#3A6EA5"
+        android:pathData="M44,52a8,8 0 1 0 16,0a8,8 0 1 0 -16,0z" />
+    <!-- highlight -->
+    <path
+        android:fillColor="#CFE3FF"
+        android:pathData="M46.5,49a2.5,2.5 0 1 0 5,0a2.5,2.5 0 1 0 -5,0z" />
+    <!-- status dot -->
+    <path
+        android:fillColor="#E53935"
+        android:pathData="M64,38.5a2,2 0 1 0 4,0a2,2 0 1 0 -4,0z" />
+    </group>
+</vector>

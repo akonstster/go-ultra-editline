@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
@@ -43,6 +44,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Crop
+import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -99,6 +102,8 @@ import app.goultra.transfer.camera.CameraFile
 import app.goultra.transfer.camera.MediaKind
 import app.goultra.transfer.camera.Multicam
 import app.goultra.transfer.camera.MulticamCutaway
+import app.goultra.transfer.camera.CutawayHandle
+import app.goultra.transfer.camera.cutawayDrag
 import app.goultra.transfer.camera.MulticamTake
 import app.goultra.transfer.camera.Project
 import app.goultra.transfer.camera.ProjectAudioClip
@@ -159,7 +164,7 @@ internal fun MulticamGroupsDialog(vm: CameraController, project: Project, onDism
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun MulticamSetup(vm: CameraController, project: Project, addMedia: Boolean = false, groupId: String? = null,
-                           addCutaways: Boolean = false, onAddSolid: (() -> Unit)? = null, onDismiss: () -> Unit) {
+                           addCutaways: Boolean = false, onAddSolid: (() -> Unit)? = null, onAddEnding: (() -> Unit)? = null, onDismiss: () -> Unit) {
     val group = project.group(groupId)
     val saved = remember(project.id, groupId) { vm.multicamPickerSelection(project, groupId) }
     val request = vm.multicamPickerRequest?.takeIf { it.projectId == project.id && groupId == null && !addMedia }
@@ -305,6 +310,7 @@ internal fun MulticamSetup(vm: CameraController, project: Project, addMedia: Boo
                 else -> tr("Мультикам", "Multicam")
             }, style = MaterialTheme.typography.titleLarge)
             if (onAddSolid != null) TextButton(onAddSolid) { Text(tr("Однотонный клип", "Solid clip")) }
+            if (onAddEnding != null) TextButton(onAddEnding) { Text(tr("Финал", "Ending")) }
             if (!addMedia && !addCutaways) Text(tr("Выбери записи и назначь один номер файлам с одной камеры.",
                 "Select recordings and give files from the same camera the same angle."),
                 style = MaterialTheme.typography.bodySmall)
@@ -569,6 +575,7 @@ private fun PickerPlayer(vm: CameraController, file: CameraFile, uri: String, ra
         val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
         ExoPlayer.Builder(context, renderers).setMediaSourceFactory(DefaultMediaSourceFactory(data)).build()
     }
+    KeepScreenAwake(player)
     DisposableEffect(player, uri, range) {
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() { firstFrame = true }
@@ -662,6 +669,8 @@ internal fun MulticamControls(
     onResult: () -> Unit,
     onSeek: (Long) -> Unit,
     onExpand: () -> Unit,
+    onCrop: (() -> Unit)?,
+    onLayout: (() -> Unit)?,
     movingCut: Boolean,
     onMovingCut: (Boolean) -> Unit,
 ) {
@@ -674,11 +683,18 @@ internal fun MulticamControls(
     val cursorShot = shots.firstOrNull { at in it.start until it.end }
     val shot = selectedShot ?: cursorShot
     val alternate = shot?.let { group.anglesFor(it.start, it.end).filterNot { angle -> angle == it.camera } }.orEmpty()
-    val cut = cursorShot?.let { group.cutAt(it, at) }
+    val canSplit = cursorShot?.let { it.file != Multicam.GAP_FILE && at - it.start >= 100L && it.end - at >= 100L } == true
     val pairs = remember(group, shots) { shots.zipWithNext().filter { (left, right) -> group.isCutBoundary(left, right) } }
+    val neighbours = remember(group, shots, shot, master.fromMs, master.sourceEndMs, vm.seenProject?.clips) {
+        if (shot == null) emptyList() else shots.zipWithNext().filter { (left, right) ->
+            (left == shot || right == shot) && vm.canJoinMulticamShots(left, right) &&
+                group.joinShots(left, right, master.fromMs, master.sourceEndMs) != null
+        }
+    }
     var boundary by remember { mutableStateOf<Long?>(null) }
     var movedSelection by remember { mutableStateOf<Long?>(null) }
     var angles by remember { mutableStateOf(false) }
+    var joins by remember { mutableStateOf(false) }
     val pair = pairs.firstOrNull { it.second.start == boundary }
     fun edgeOf(current: Multicam.Shot): Long? =
         pairs.asSequence().filter { it.first == current || it.second == current }.map { it.second.start }
@@ -705,9 +721,9 @@ internal fun MulticamControls(
     Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(1.dp),
     ) {
-        TextButton({
+        MulticamToolButton({
             onExpand()
             boundary = null
             onMovingCut(false)
@@ -716,24 +732,24 @@ internal fun MulticamControls(
             Text(tr("Готово", "Done"))
         }
         if (expanded) {
-            if (audition != null) TextButton(onResult) { Text(tr("К результату", "Back to result")) }
-            TextButton(onClick = {
-                val (angle, until) = cut ?: return@TextButton
-                vm.editMulticam { it.replaceShot(at, until, angle) }
-                onResult()
-            }, enabled = !playing && cut != null) { Text(tr("Склейка", "Cut")) }
-            TextButton(onClick = {
-                onMovingCut(!movingCut)
-                boundary = if (!movingCut) shot?.let(::edgeOf) else null
-                boundary?.let {
-                    onSeek(master.projectAt(it))
-                    onResult()
-                }
-            }, enabled = movingCut || !playing && shot?.let(::edgeOf) != null && master.contains(clock)) {
-                Text(tr("Сдвиг склейки", "Move cut"))
+            if (onCrop != null) IconButton(onCrop, Modifier.size(40.dp), enabled = !playing) {
+                Icon(Icons.Filled.Crop, tr("Кроп", "Crop"), Modifier.size(19.dp))
             }
+            if (onLayout != null) IconButton(onLayout, Modifier.size(40.dp), enabled = !playing) {
+                Icon(Icons.Filled.ViewColumn, tr("Править раскладку", "Edit layout"), Modifier.size(19.dp))
+            }
+            if (audition != null) MulticamToolButton(onResult) { Text(tr("К результату", "Back to result")) }
+            MulticamToolButton(onClick = {
+                val current = cursorShot ?: return@MulticamToolButton
+                vm.editMulticam(Phrase("Разрезан план", "Split shot")) { it.splitShot(current, at) }
+                onMovingCut(false)
+                boundary = null
+                onShotSelected(master.projectAt(at))
+                onSeek(master.projectAt(at))
+                onResult()
+            }, enabled = !playing && canSplit) { Text(tr("Разрезать", "Split")) }
             Box {
-                TextButton({ angles = true }, enabled = !playing && alternate.isNotEmpty()) {
+                MulticamToolButton({ angles = true }, enabled = !playing && alternate.isNotEmpty()) {
                     Text(tr("Ракурс", "Angle"))
                 }
                 DropdownMenu(expanded = angles, onDismissRequest = { angles = false }) {
@@ -746,24 +762,60 @@ internal fun MulticamControls(
                     }
                 }
             }
+            fun join(left: Multicam.Shot, right: Multicam.Shot) {
+                if (!vm.canJoinMulticamShots(left, right)) return
+                vm.editMulticam(Phrase("Соединены планы", "Joined shots")) {
+                    it.joinShots(left, right, master.fromMs, master.sourceEndMs)
+                }
+                onMovingCut(false)
+                boundary = null
+                onShotSelected(master.projectAt(right.start))
+                onResult()
+            }
+            Box {
+                MulticamToolButton({
+                    if (neighbours.size == 1) neighbours.single().let { join(it.first, it.second) }
+                    else joins = true
+                }, enabled = !playing && neighbours.isNotEmpty()) { Text(tr("Соединить", "Join")) }
+                DropdownMenu(joins, { joins = false }) {
+                    neighbours.forEach { (left, right) ->
+                        val label = if (left == shot) tr("С последующим", "With next shot") else tr("С предыдущим", "With previous shot")
+                        DropdownMenuItem(text = { Text(label) }, onClick = { joins = false; join(left, right) })
+                    }
+                }
+            }
+            MulticamToolButton(onClick = {
+                onMovingCut(!movingCut)
+                boundary = if (!movingCut) shot?.let(::edgeOf) else null
+                boundary?.let {
+                    onSeek(master.projectAt(it))
+                    onResult()
+                }
+            }, enabled = movingCut || !playing && shot?.let(::edgeOf) != null && master.contains(clock)) {
+                Text(tr("Сдвиг склейки", "Move cut"))
+            }
+
         }
-    }
-    if (expanded && pair != null && !playing) {
-        val fps = vm.projectFile(pair.second.file)?.fps?.takeIf { it > 0 } ?: 30
-        val step = (1000.0 / fps).roundToLong()
-        val current = pair.second.start
-        val projectTime = master.projectAt(current)
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically) {
+        if (expanded && pair != null && !playing) {
+            val fps = vm.projectFile(pair.second.file)?.fps?.takeIf { it > 0 } ?: 30
+            val step = (1000.0 / fps).roundToLong()
+            val current = pair.second.start
+            val projectTime = master.projectAt(current)
             Text(formatDuration((projectTime / 1000L).toInt()) + "." +
                 (projectTime % 1000L).toString().padStart(3, '0'), style = MaterialTheme.typography.labelMedium)
-            TextButton({ move(current - step) }, enabled = group.roll(pair.first, pair.second, current - step) != null) { Text("−1") }
-            TextButton({ move(current + step) }, enabled = group.roll(pair.first, pair.second, current + step) != null) { Text("+1") }
-            TextButton({ move(at) }, enabled = at != current && group.roll(pair.first, pair.second, at) != null) {
+            MulticamToolButton({ move(current - step) }, enabled = group.roll(pair.first, pair.second, current - step) != null) { Text("−1") }
+            MulticamToolButton({ move(current + step) }, enabled = group.roll(pair.first, pair.second, current + step) != null) { Text("+1") }
+            MulticamToolButton({ move(at) }, enabled = at != current && group.roll(pair.first, pair.second, at) != null) {
                 Text(tr("К курсору", "To playhead"))
             }
         }
     }
+}
+
+@Composable
+private fun MulticamToolButton(onClick: () -> Unit, enabled: Boolean = true, content: @Composable () -> Unit) {
+    TextButton(onClick, Modifier.height(40.dp), enabled = enabled,
+        contentPadding = PaddingValues(horizontal = 7.dp)) { content() }
 }
 
 private fun syncSeconds(at: Long): String =
@@ -890,6 +942,10 @@ internal fun MulticamRows(
     var reviewId by remember(group.referenceFile) { mutableStateOf<String?>(null) }
     val selectedReview = group.takes.firstOrNull { it.id == reviewId && !it.cutaway && (it.needsReview || it.startMs == null) }
     val origin = master.startMs - master.fromMs
+    val montageJoints = remember(group, master.fromMs, master.sourceEndMs) {
+        group.copy(cutaways = emptyList()).shots(master.fromMs, master.sourceEndMs)
+            .flatMap { listOf(it.start, it.end) }.distinct()
+    }
     val files = remember(group.takes) { group.takes.filterNot { it.cutaway }.map { it.file }.distinct() }
     val peaks = remember(files, vm.musicVersion) { files.associateWith(vm::multicamPeaks) }
 
@@ -906,7 +962,7 @@ internal fun MulticamRows(
             val audible = placed.firstOrNull { it.id == audition }
             val label = review?.file ?: audible?.file
             var pendingDrag by remember(camera, placed) { mutableStateOf<Pair<String, Long>?>(null) }
-            var draggingCutaway by remember(camera, inserts) { mutableStateOf<Pair<MulticamCutaway, Long>?>(null) }
+            var draggingCutaway by remember(camera, inserts) { mutableStateOf<Pair<MulticamCutaway, MulticamCutaway>?>(null) }
             fun toggle(take: MulticamTake) {
                 if (reviewId == take.id) reviewId = null else {
                     reviewId = take.id
@@ -941,7 +997,7 @@ internal fun MulticamRows(
             if (camera == null || placed.isNotEmpty() || pendingReviews.isNotEmpty()) Box(
                 Modifier.fillMaxWidth().height(40.dp * rowScale).clipToBounds(),
             ) {
-                Canvas(Modifier.matchParentSize().pointerInput(placed, pendingReviews, inserts, master, review?.id) {
+                Canvas(Modifier.matchParentSize().pointerInput(placed, pendingReviews, inserts, montageJoints, master, review?.id) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val g = layout()
@@ -956,9 +1012,21 @@ internal fun MulticamRows(
                         }
                         val hits = placed.filter { it.available(at - origin) }
                         val take = hits.firstOrNull { it.id == shown } ?: hits.lastOrNull()
-                        val insert = inserts.firstOrNull { at - origin in it.atMs until it.endMs }
+                        val nearestHandle = inserts.asSequence().flatMap { cut ->
+                            val left = g.rawX(origin + cut.atMs, scrollX)
+                            val right = g.rawX(origin + cut.endMs, scrollX)
+                            val touch = minOf(18.dp.toPx(), (right - left) / 3)
+                            sequenceOf(
+                                Triple(cut, CutawayHandle.START, abs(down.position.x - left))
+                                    .takeIf { cut.atMs >= master.fromMs && it.third <= touch },
+                                Triple(cut, CutawayHandle.END, abs(down.position.x - right))
+                                    .takeIf { cut.endMs <= master.sourceEndMs && it.third <= touch },
+                            ).filterNotNull()
+                        }.minByOrNull { it.third }
+                        val insert = nearestHandle?.first ?: inserts.firstOrNull { at - origin in it.atMs until it.endMs }
                         if (badge == null && take == null && insert == null) return@awaitEachGesture
-                        val tap = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                        val handle = nearestHandle?.second ?: CutawayHandle.BODY.takeIf { insert != null }
+                        val tap = if (nearestHandle != null) null else withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
                             while (true) {
                                 val event = awaitPointerEvent()
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull false
@@ -985,8 +1053,11 @@ internal fun MulticamRows(
                             }
                         }
                         if (tap != null || badge != null ||
-                            (insert == null && (take == null || take.file == group.referenceFile)) ||
-                            (insert != null && insert.lengthMs > master.durationMs)) return@awaitEachGesture
+                            (insert == null && (take == null || take.file == group.referenceFile))) return@awaitEachGesture
+                        val cutDrag = if (insert != null && handle != null)
+                            group.cutawayDrag(insert, handle, master.fromMs, master.sourceEndMs, montageJoints)
+                        else null
+                        if (insert != null && cutDrag == null) return@awaitEachGesture
                         val start = insert?.atMs ?: checkNotNull(take).previewStartMs
                         var offset = start
                         var dragging = false
@@ -998,8 +1069,12 @@ internal fun MulticamRows(
                                 if (!change.pressed) {
                                     if (dragging) {
                                         if (insert != null) {
-                                            vm.moveMulticamCutaway(insert, offset)
-                                            result()
+                                            val changed = draggingCutaway?.second
+                                            if (changed != null && vm.applyMulticamCutawayDrag(insert, changed)) {
+                                                result()
+                                                val at = if (handle == CutawayHandle.END) changed.endMs else changed.atMs
+                                                seekResult((origin + at).coerceIn(master.startMs, master.endMs - 1))
+                                            }
                                         } else if (take != null) {
                                             vm.placeMulticamTake(take.id, offset)
                                             inspect(take, null)
@@ -1009,16 +1084,22 @@ internal fun MulticamRows(
                                     break
                                 }
                                 val dx = change.position.x - down.position.x
-                                if (!dragging && abs(dx) < 1f) continue
+                                if (!dragging) {
+                                    val dy = change.position.y - down.position.y
+                                    val slop = if (nearestHandle != null) 3.dp.toPx() else 1f
+                                    if (nearestHandle != null && abs(dy) > slop && abs(dy) > abs(dx)) break
+                                    if (abs(dx) < slop) continue
+                                }
                                 if (!dragging) draggingChange(true)
                                 dragging = true
                                 change.consume()
-                                val target = start + (dx / g.pxPerMs.coerceAtLeast(0.0001f)).roundToLong()
-                                if (insert != null) {
-                                    offset = target.coerceIn(master.fromMs, master.sourceEndMs - insert.lengthMs)
-                                    draggingCutaway = insert to offset
+                                val scale = g.pxPerMs.coerceAtLeast(0.0001f)
+                                val delta = (dx / scale).roundToLong()
+                                if (insert != null && cutDrag != null) {
+                                    val snap = (8.dp.toPx() / scale).roundToLong().coerceIn(1L, 200L)
+                                    draggingCutaway = insert to cutDrag.at(delta, snap)
                                 } else if (take != null) {
-                                    offset = target.coerceIn(master.fromMs + 1L - take.lengthMs, master.sourceEndMs - 1L)
+                                    offset = (start + delta).coerceIn(master.fromMs + 1L - take.lengthMs, master.sourceEndMs - 1L)
                                     pendingDrag = take.id to offset
                                 }
                             }
@@ -1056,16 +1137,23 @@ internal fun MulticamRows(
                         }
                     }
                     for (cut in inserts) {
-                        val from = draggingCutaway?.takeIf { it.first == cut }?.second ?: cut.atMs
-                        val left = g.rawX(origin + maxOf(master.fromMs, from), scrollX).coerceIn(0f, size.width)
-                        val right = g.rawX(origin + minOf(master.sourceEndMs, from + cut.lengthMs), scrollX).coerceIn(0f, size.width)
+                        val draft = draggingCutaway?.takeIf { it.first == cut }?.second ?: cut
+                        val rawLeft = g.rawX(origin + draft.atMs, scrollX)
+                        val rawRight = g.rawX(origin + draft.endMs, scrollX)
+                        val left = g.rawX(origin + maxOf(master.fromMs, draft.atMs), scrollX).coerceIn(0f, size.width)
+                        val right = g.rawX(origin + minOf(master.sourceEndMs, draft.endMs), scrollX).coerceIn(0f, size.width)
                         if (right <= left) continue
                         val bar = Size(right - left, size.height - 12.dp.toPx())
                         drawRect(color.copy(alpha = if (cut.manual || draggingCutaway?.first == cut) 0.64f else 0.37f),
                             Offset(left, 6.dp.toPx()), bar)
                         drawRect(color, Offset(left, 6.dp.toPx()), bar, style = Stroke(1.dp.toPx()))
-                        val inset = 4.dp.toPx()
-                        if (right - left >= 24.dp.toPx()) {
+                        val handleWidth = minOf(6.dp.toPx(), (right - left) / 3)
+                        if (rawLeft >= left && handleWidth >= 1f)
+                            drawRect(color, Offset(left, 6.dp.toPx()), Size(handleWidth, bar.height))
+                        if (rawRight <= right && handleWidth >= 1f)
+                            drawRect(color, Offset(right - handleWidth, 6.dp.toPx()), Size(handleWidth, bar.height))
+                        val inset = 8.dp.toPx()
+                        if (right - left >= 28.dp.toPx()) {
                             val label = labels.measure(cut.file.substringBeforeLast('.'), cutawayText,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 constraints = Constraints(maxWidth = (right - left - 2 * inset).toInt()))

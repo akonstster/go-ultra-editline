@@ -1,4 +1,4 @@
-﻿import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.OutputDirectory
@@ -25,12 +25,16 @@ abstract class GenerateBuildInfo : DefaultTask() {
     @get:InputFile
     abstract val projectLicense: RegularFileProperty
 
+    @get:InputFile
+    abstract val helpPage: RegularFileProperty
+
     @TaskAction
     fun generate() {
         val directory = outputDir.get().asFile
         directory.mkdirs()
         directory.resolve("build-info.txt").writeText(System.currentTimeMillis().toString())
         projectLicense.get().asFile.copyTo(directory.resolve("LICENSE.txt"), overwrite = true)
+        helpPage.get().asFile.copyTo(directory.resolve("help.html"), overwrite = true)
     }
 }
 
@@ -49,8 +53,8 @@ android {
         applicationId = "app.goultra.transfer"
         minSdk = 29 // WifiNetworkSpecifier, MediaStore without storage permission
         targetSdk = 35
-        versionCode = 112
-        versionName = "1.0.0"
+        versionCode = 130
+        versionName = "1.0.1"
     }
 
     signingConfigs {
@@ -97,6 +101,7 @@ androidComponents {
         val task = tasks.register<GenerateBuildInfo>("generate${variant.name.replaceFirstChar { it.uppercase() }}BuildInfo") {
             outputDir.set(layout.buildDirectory.dir("generated/build-info/${variant.name}"))
             projectLicense.set(rootProject.layout.projectDirectory.file("../LICENSE"))
+            helpPage.set(rootProject.layout.projectDirectory.file("../docs/help.html"))
             outputs.upToDateWhen { false }
         }
         variant.sources.assets?.addGeneratedSourceDirectory(task, GenerateBuildInfo::outputDir)

@@ -149,11 +149,14 @@ internal fun placeCaption(wanted: CaptionFrameBox, frameHeight: Float, gap: Floa
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
-internal fun captionEffect(assets: AssetManager, captions: List<PositionedText>): OverlayEffect =
+internal fun captionEffect(assets: AssetManager, captions: List<PositionedText>,
+                           watermark: android.graphics.drawable.Drawable? = null,
+                           watermarkUntilMs: Long = Long.MAX_VALUE): OverlayEffect =
     OverlayEffect(listOf(object : BitmapOverlay() {
         private val painter = CaptionPainter(assets)
         private var size = Size(1, 1)
         private var visible = emptyList<ProjectTextCue>()
+        private var watermarkVisible = false
         private var bitmap: Bitmap? = null
         private var spare: Bitmap? = null
 
@@ -168,13 +171,38 @@ internal fun captionEffect(assets: AssetManager, captions: List<PositionedText>)
         override fun getBitmap(presentationTimeUs: Long): Bitmap {
             val at = presentationTimeUs / 1000L
             val active = captions.filter { at >= it.fromMs && at < it.untilMs }.map { it.cue }
-            bitmap?.takeIf { active == visible }?.let { return it }
+            val brand = watermark != null && at < watermarkUntilMs
+            bitmap?.takeIf { active == visible && brand == watermarkVisible }?.let { return it }
             val image = spare ?: Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
             image.eraseColor(android.graphics.Color.TRANSPARENT)
-            painter.draw(Canvas(image), size.width.toFloat(), size.height.toFloat(), active)
+            val canvas = Canvas(image)
+            painter.draw(canvas, size.width.toFloat(), size.height.toFloat(), active)
+            if (brand) drawExportMark(canvas, checkNotNull(watermark), size.width, size.height)
             visible = active
+            watermarkVisible = brand
             spare = bitmap
             bitmap = image
             return image
         }
     }))
+
+private fun drawExportMark(canvas: Canvas, mark: android.graphics.drawable.Drawable, width: Int, height: Int) {
+    val unit = minOf(width, height).toFloat()
+    val icon = (unit * 0.035f).coerceAtLeast(1f)
+    val margin = unit * 0.035f
+    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+        textSize = icon * 0.66f
+        color = 0x4dffffff
+        setShadowLayer(icon * 0.08f, 0f, icon * 0.025f, 0x55000000)
+    }
+    val right = width - margin
+    val bottom = height - margin
+    val textX = right - paint.measureText("Editline")
+    val iconRight = textX - icon * 0.27f
+    val baseline = bottom - icon * 0.5f - (paint.ascent() + paint.descent()) / 2f
+    mark.setBounds((iconRight - icon).toInt(), (bottom - icon).toInt(), iconRight.toInt(), bottom.toInt())
+    mark.alpha = 77
+    mark.draw(canvas)
+    canvas.drawText("Editline", textX, baseline, paint)
+}

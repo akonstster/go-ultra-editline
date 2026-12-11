@@ -49,8 +49,9 @@ import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 @Composable
-internal fun ProjectFrameDialog(frame: ProjectFrame, colour: Int, save: (ProjectFrame, Int) -> Unit, close: () -> Unit) {
+internal fun ProjectFrameDialog(frame: ProjectFrame, colour: Int, watermark: Boolean, save: (ProjectFrame, Int, Boolean) -> Unit, close: () -> Unit) {
     var settings by remember { mutableStateOf(frame) }
+    var exportMark by remember(watermark) { mutableStateOf(watermark) }
     var value by remember(colour) { mutableIntStateOf(colour) }
     val (width, height) = settings.copy(sourceWidth = frame.sourceWidth, sourceHeight = frame.sourceHeight).size()
     AlertDialog(
@@ -85,9 +86,13 @@ internal fun ProjectFrameDialog(frame: ProjectFrame, colour: Int, save: (Project
                 }
                 Text(tr("Фон проекта", "Project background"), Modifier.padding(top = 8.dp))
                 ProjectColourPicker(value) { value = it }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(tr("Водяной знак при экспорте", "Watermark on export"), Modifier.weight(1f))
+                    androidx.compose.material3.Switch(exportMark, { exportMark = it })
+                }
             }
         },
-        confirmButton = { TextButton({ save(settings, value) }) { Text(tr("Сохранить", "Save")) } },
+        confirmButton = { TextButton({ save(settings, value, exportMark) }) { Text(tr("Сохранить", "Save")) } },
         dismissButton = { TextButton(close) { Text(tr("Отмена", "Cancel")) } },
     )
 }
@@ -118,11 +123,12 @@ private fun <T> FrameOption(title: String, current: T, options: List<T>, label: 
 
 @Composable
 internal fun ClipFramingControls(value: ClipFraming, defaultFit: FrameFit, set: (ClipFraming) -> Unit,
-                                 save: () -> Unit, close: () -> Unit) {
+                                 save: () -> Unit, close: () -> Unit, crop: (() -> Unit)? = null) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
         FrameOption(tr("Кадрирование", "Framing"), value.fit, listOf(null, FrameFit.FIT, FrameFit.FILL), {
             if (it == null) tr("Как в проекте", "Use project settings") else frameFitLabel(it)
         }) { set(value.copy(fit = it)) }
+        if (crop != null) TextButton(crop) { Text(tr("Кроп", "Crop")) }
         if ((value.fit ?: defaultFit) == FrameFit.FILL) {
             Text(tr("Перетащите изображение в кадре", "Drag the picture to reframe"), style = MaterialTheme.typography.bodySmall)
         }

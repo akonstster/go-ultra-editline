@@ -44,11 +44,14 @@ import app.goultra.transfer.camera.ProjectAudioClip
 import app.goultra.transfer.camera.AudioAnalysisMode
 import kotlin.math.abs
 
-internal data class DropSelection(val clipId: String, val sourceMs: Long)
+internal data class DropSelection(val clipId: String, val sourceMs: Long, val tempo: Boolean = false)
 internal val MainDropColor = Color(0xFFB74FFF)
 
 internal fun ProjectAudioClip.visibleDrops(): List<Long> =
     source.drops.filter { it >= fromMs && it < sourceEndMs }
+
+internal fun ProjectAudioClip.visibleTempoAnchors() =
+    source.tempoAnchors.filter { it.atMs >= fromMs && it.atMs < sourceEndMs }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable

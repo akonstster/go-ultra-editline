@@ -64,11 +64,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -83,6 +83,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import app.goultra.transfer.camera.CameraFile
 import app.goultra.transfer.camera.ClipFraming
+import androidx.compose.ui.graphics.asImageBitmap
 import app.goultra.transfer.camera.FrameFit
 import app.goultra.transfer.camera.MediaKind
 import app.goultra.transfer.camera.Project
@@ -94,6 +95,10 @@ import app.goultra.transfer.camera.VideoLayers
 import app.goultra.transfer.camera.VideoLayout
 import app.goultra.transfer.camera.VideoMask
 import app.goultra.transfer.camera.VideoZone
+import app.goultra.transfer.camera.VideoTransition
+import app.goultra.transfer.camera.VideoTransitionMode
+import app.goultra.transfer.camera.SplitBackground
+import app.goultra.transfer.camera.panelMotion
 import app.goultra.transfer.camera.placement
 import app.goultra.transfer.camera.snapToEdges
 import app.goultra.transfer.camera.transform
@@ -119,10 +124,12 @@ internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: Pro
     var active by remember { mutableIntStateOf(if (split) initialZone.coerceIn(0, draft.zones().lastIndex) else 1) }
     var adjustingPicture by remember { mutableStateOf(split) }
     var pictureMoved by remember { mutableStateOf(false) }
+    var cropping by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
     var blendMenu by remember { mutableStateOf(false) }
+    var showTransitions by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val current = draft.extra.getOrNull(active - 1)
+    val current = draft.zoneLayer(active)
     val offset = at.coerceIn(0L, (clip.durationMs - 1).coerceAtLeast(0L))
     val montagePieces = remember(clip, group, master) {
         if (group == null || master == null) listOf(clip)
@@ -135,40 +142,47 @@ internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: Pro
             ?.let { it.file to (it.fromMs + offset - montageStarts[index]) }
     }
     val base by sourceFrame(vm, picture, exact = true)
-    val zoneHasSound = split && !fullFrame && if (active == 0) {
-        picture?.let { vm.previewFile(it.first)?.kind } == MediaKind.VIDEO
-    } else current != null
-    val zoneMuted = if (active == 0) draft.baseMuted ?: (group != null) else current?.muted ?: true
-    val resolved = remember(draft.extra, group, master, offset, overlayOffset, layoutOrigin) {
-        if (overlayOffset != null) draft.shifted(overlayOffset).extra
-        else if (group == null || master == null) draft.shifted(offset).extra
+    val zoneHasSound = split && !fullFrame && when {
+        current != null -> vm.previewFile(current.file)?.kind == MediaKind.VIDEO
+        active == 0 -> picture?.let { vm.previewFile(it.first)?.kind } == MediaKind.VIDEO
+        else -> false
+    }
+    val zoneMuted = current?.muted ?: if (active == 0) draft.baseMuted ?: (group != null) else true
+    val resolved = remember(draft, group, master, offset, overlayOffset, layoutOrigin) {
+        if (overlayOffset != null) draft.shifted(overlayOffset)
+        else if (group == null || master == null) draft.shifted(offset)
         else {
             val start = layoutOrigin ?: master.fromMs
-            draft.forMulticam(group.montage, start, (master.fromMs + offset - start).coerceAtLeast(0L)).extra
+            draft.forMulticam(group.montage, start, (master.fromMs + offset - start).coerceAtLeast(0L))
         }
     }
-    fun visibleSource(index: Int) = resolved.getOrNull(index)?.takeIf {
+    fun visibleSource(zone: Int) = resolved.zoneLayer(zone)?.takeIf {
         it.delayMs == 0L && (it.sourceEndMs == null || it.fromMs < it.sourceEndMs)
     }?.let { it.file to it.fromMs }
-    val image1 by sourceFrame(vm, visibleSource(0), exact = true)
-    val image2 by sourceFrame(vm, visibleSource(1), exact = true)
-    val image3 by sourceFrame(vm, visibleSource(2), exact = true)
-    val pictures = listOf(base, image1, image2, image3)
+    fun withCrop(framing: ClipFraming, name: String?): ClipFraming =
+        framing.copy(crop = framing.crop ?: name?.let(vm.fileCrops::get))
+    fun sourceAt(zone: Int) = visibleSource(zone) ?: picture.takeIf { zone == 0 }
+    fun framingAt(zone: Int) = resolved.zoneLayer(zone)?.framing ?: draft.baseFraming.takeIf { zone == 0 }
+    val cropSource = sourceAt(active)
+    val firstSource = visibleSource(0)
+    val firstImage by sourceFrame(vm, firstSource, exact = true)
+    val image1 by sourceFrame(vm, visibleSource(1), exact = true)
+    val image2 by sourceFrame(vm, visibleSource(2), exact = true)
+    val image3 by sourceFrame(vm, visibleSource(3), exact = true)
+    val pictures = listOf(if (firstSource == null) base else firstImage, image1, image2, image3)
 
-    fun replace(layer: VideoLayer?) {
-        if (active !in 1..3) return
-        draft = draft.copy(extra = List(maxOf(active, draft.extra.size)) { i -> if (i == active - 1) layer else draft.extra.getOrNull(i) })
-    }
+    fun replace(layer: VideoLayer?) { draft = draft.withZoneLayer(active, layer) }
     fun reframe(next: ClipFraming) {
-        if (active == 0) draft = draft.copy(baseFraming = next)
+        if (active == 0 && current == null) draft = draft.copy(baseFraming = next)
         else current?.let { replace(it.copy(framing = next)) }
     }
     fun adjustFrame(change: (ClipFraming, Float, VideoZone) -> ClipFraming) {
-        val framing = if (active == 0) draft.baseFraming else current?.framing
+        val framing = framingAt(active).takeUnless { active == 0 && current != null && firstSource == null }
         val bitmap = pictures.getOrNull(active)
         if (framing == null || bitmap == null) return
         val zone = if (split) draft.zones()[active] else layerViewport(draft, draft.zones().first())
-        reframe(change(framing, bitmap.width.toFloat() / bitmap.height, zone))
+        val aspect = bitmap.width.toFloat() / bitmap.height
+        reframe(change(framing, withCrop(framing, cropSource?.first).crop?.aspect(aspect) ?: aspect, zone))
     }
     val onTransform by rememberUpdatedState<(Offset, Offset, Float) -> Unit>({ focus, pan, scale ->
         if (fullFrame || !split && current == null) return@rememberUpdatedState
@@ -206,7 +220,7 @@ internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: Pro
             if (zone >= 0) {
                 active = zone
                 adjustingPicture = true
-                if (zone > 0 && draft.extra.getOrNull(zone - 1) == null) picking = true
+                if (zone > 0 && draft.zoneLayer(zone) == null) picking = true
             }
         }
     })
@@ -214,7 +228,7 @@ internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: Pro
         val angles = group?.montage?.takes.orEmpty().filter { it.startMs != null && !it.needsReview && !it.cutaway }
             .distinctBy { it.camera }
         LayerSourcePicker(vm, angles.map { it.camera to it.file }, onClose = { picking = false }, onPick = { file, angle ->
-            val slot = active - 1
+            val zone = active
             val media = vm.previewFile(file)
             val layer = VideoLayer(file, camera = angle, sourceEndMs = media?.durationSec?.times(1_000L)
                 ?.takeIf { split && angle == null && it > 0 })
@@ -222,10 +236,8 @@ internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: Pro
             picking = false
             if (split && angle == null) scope.launch {
                 val length = vm.layoutSourceLength(file) ?: return@launch
-                val assigned = draft.extra.getOrNull(slot)?.takeIf { it.file == file && it.camera == null } ?: return@launch
-                draft = draft.copy(extra = draft.extra.mapIndexed { i, item ->
-                    if (i == slot) assigned.copy(sourceEndMs = length) else item
-                })
+                val assigned = draft.zoneLayer(zone)?.takeIf { it.file == file && it.camera == null } ?: return@launch
+                draft = draft.withZoneLayer(zone, assigned.copy(sourceEndMs = length))
             }
         })
     } else PickerSheet(onDismiss = onClose) {
@@ -267,15 +279,20 @@ internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: Pro
                     }) {
                     if (split && !fullFrame) {
                         draft.zones().forEachIndexed { index, zone ->
-                            val framing = if (index == 0) draft.baseFraming else draft.extra.getOrNull(index - 1)?.framing
+                            val framing = framingAt(index)
                             val path = zone.path(size.width, size.height)
-                            drawMovie(pictures[index], zone, framing ?: ClipFraming(FrameFit.FILL), cover = true)
+                            val source = sourceAt(index)
+                            drawMovie(pictures[index], zone, withCrop(framing ?: ClipFraming(FrameFit.FILL), source?.first), cover = true)
                             drawPath(path, if (index == active) Color(0xFFFFCF51) else Color.White.copy(alpha = 0.7f), style = Stroke(1.5.dp.toPx()))
                         }
                     } else {
                         val zone = draft.zones().first()
-                        drawMovie(base, zone, clip.framing.copy(fit = clip.framing.fit ?: frame.fit))
-                        if (!fullFrame) drawMaskedMovie(image1, mask, draft, zone)
+                        drawMovie(base, zone, withCrop(clip.framing.copy(fit = clip.framing.fit ?: frame.fit), picture?.first))
+                        val masked = draft.extra.firstOrNull()
+                        if (!fullFrame && masked != null) {
+                            drawMaskedMovie(image1, mask, draft.copy(extra = listOf(masked.copy(
+                                framing = withCrop(masked.framing, visibleSource(1)?.first)))), zone)
+                        }
                     }
                 }
             }
@@ -330,14 +347,16 @@ internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: Pro
             }
             if (!fullFrame && (split || current != null)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    val sourceName = if (active == 0) picture?.first else current?.let { source ->
+                    val sourceName = current?.let { source ->
                         source.camera?.let { tr("Камера %s", "Camera %s").format(it) } ?: source.file
-                    }
+                    } ?: tr("Исходный план", "Original shot").takeIf { active == 0 }
                     Text(sourceName.orEmpty(), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.bodyMedium)
-                    if (active > 0 && overlayOffset == null) {
+                    if (overlayOffset == null) {
                         TextButton({ picking = true }) { Text(tr("Выбрать видео", "Choose video")) }
-                        if (current != null) TextButton({ replace(null) }) { Text(tr("Убрать", "Remove")) }
+                        if (current != null) TextButton({ replace(null) }) {
+                            Text(if (active == 0) tr("Вернуть план", "Restore shot") else tr("Убрать", "Remove"))
+                        }
                     }
                     if (overlayMuted != null && onToggleOverlaySound != null) {
                         CompositionSound(overlayMuted, tr("Включить звук наложения", "Unmute overlay"),
@@ -345,16 +364,27 @@ internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: Pro
                     }
                     if (zoneHasSound) {
                         CompositionSound(zoneMuted, tr("Включить звук зоны", "Unmute zone"), tr("Выключить звук зоны", "Mute zone")) {
-                            if (active == 0) draft = draft.copy(baseMuted = !zoneMuted)
+                            if (active == 0 && current == null) draft = draft.copy(baseMuted = !zoneMuted)
                             else current?.let { replace(it.copy(muted = !zoneMuted)) }
                         }
                     }
                 }
             }
+            if (!fullFrame && cropSource != null && (active != 0 || current == null || firstSource != null)) {
+                val cropFile = vm.previewFile(cropSource.first)
+                TextButton({ cropping = true }, enabled = cropFile != null) { Text(tr("Кроп", "Crop")) }
+                if (cropping && cropFile != null) {
+                    val framing = framingAt(active) ?: ClipFraming()
+                    val zone = if (split) draft.zones()[active] else layerViewport(draft, draft.zones().first())
+                    SourceCropEditor(vm, cropFile, cropSource.second, framing.crop, vm.fileCrops[cropFile.name],
+                        frame.cropDestination(framing, zone, cover = true),
+                        onSave = { reframe(framing.copy(crop = it)); cropping = false }, onClose = { cropping = false })
+                }
+            }
             if (zoneHasSound) {
-                val volume = if (active == 0) draft.baseVolume else current?.volume ?: 1.0
+                val volume = current?.volume ?: if (active == 0) draft.baseVolume else 1.0
                 Level(tr("Громкость зоны", "Zone volume"), volume, "zone:$active", enabled = !zoneMuted) {
-                    if (active == 0) draft = draft.copy(baseVolume = it)
+                    if (active == 0 && current == null) draft = draft.copy(baseVolume = it)
                     else current?.let { layer -> replace(layer.copy(volume = it)) }
                 }
             }
@@ -382,6 +412,25 @@ internal fun VideoLayersEditor(vm: CameraController, project: Project, clip: Pro
                     CompositionTab(draft.invert, tr("Инверсия", "Invert")) { draft = draft.copy(invert = !draft.invert) }
                 }
             }
+            if (!fullFrame && draft.visibleLayers().isNotEmpty()) {
+                TextButton({ showTransitions = !showTransitions }) {
+                    Text(tr("Появление и исчезание", "Entrance and exit") + if (showTransitions) "  ▴" else "  ▾")
+                }
+                if (showTransitions) {
+                    if (split) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            CompositionTab(draft.splitBackground == SplitBackground.PROJECT, tr("Фон проекта", "Project background")) {
+                                draft = draft.copy(splitBackground = SplitBackground.PROJECT)
+                            }
+                            CompositionTab(draft.splitBackground == SplitBackground.ORIGINAL, tr("Исходный план", "Original shot")) {
+                                draft = draft.copy(splitBackground = SplitBackground.ORIGINAL)
+                            }
+                        }
+                    }
+                    TransitionControl(tr("Появление", "Entrance"), draft.entrance, split) { draft = draft.copy(entrance = it) }
+                    TransitionControl(tr("Исчезание", "Exit"), draft.exit, split, nextShot = split) { draft = draft.copy(exit = it) }
+                }
+            }
             Row(Modifier.fillMaxWidth().padding(bottom = 16.dp), horizontalArrangement = Arrangement.End) {
                 TextButton(onClose) { Text(tr("Отмена", "Cancel")) }
                 Button({ onSave(draft) }, enabled = draft.visibleLayers().isNotEmpty() || draft.layout == VideoLayout.FULL) {
@@ -397,6 +446,39 @@ private fun CompositionSound(muted: Boolean, unmute: String, mute: String, onTog
     IconButton(onToggle) {
         Icon(if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
             contentDescription = if (muted) unmute else mute)
+    }
+}
+
+@Composable
+private fun TransitionControl(label: String, transition: VideoTransition, split: Boolean, nextShot: Boolean = false,
+                              onChange: (VideoTransition) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    fun name(mode: VideoTransitionMode) = when (mode) {
+        VideoTransitionMode.CUT -> tr("Резко", "Cut")
+        VideoTransitionMode.FADE -> tr("Плавно", "Fade")
+        VideoTransitionMode.WIPE -> tr("Сдвиг границы", "Moving edge")
+        VideoTransitionMode.STEPS -> tr("По частям", "Panels in sequence")
+        VideoTransitionMode.FLIP -> tr("Разворот панелей", "Flip panels")
+        VideoTransitionMode.NEXT_SHOT -> tr("В следующий план", "To next shot")
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f))
+        Box {
+            TextButton({ open = true }) { Text(name(transition.mode) + "  ▾") }
+            DropdownMenu(open, { open = false }) {
+                val modes = if (split) VideoTransitionMode.entries.filter { nextShot || it != VideoTransitionMode.NEXT_SHOT }
+                else listOf(VideoTransitionMode.CUT, VideoTransitionMode.FADE)
+                for (mode in modes) DropdownMenuItem(text = { Text(name(mode)) }, onClick = {
+                    onChange(transition.copy(mode = mode))
+                    open = false
+                })
+            }
+        }
+    }
+    if (transition.mode != VideoTransitionMode.CUT) {
+        val duration = transition.durationMs / 1000f
+        CompositionSlider(tr("Длительность", "Duration") + " " + "%.2f".format(duration) + tr(" с", " s"),
+            duration, 0.1f..3f) { onChange(transition.copy(durationMs = (it * 20).roundToInt() * 50L)) }
     }
 }
 
@@ -456,10 +538,11 @@ internal fun VideoCompositionStill(vm: CameraController, clip: ProjectClip, offs
     val styles = clip.compositingLayers().map { it.shifted(offset) }
     val samples = styles.mapIndexed { index, style ->
         key(index) {
-            val pictures = style.extra.take(style.extraSlots).mapIndexed { slot, layer ->
-                key(slot) { sourceFrame(vm, layer?.let { it.file to it.fromMs }, exact = true).value }
+            val pictures = style.pictureLayers().associate { (slot, layer) ->
+                val visible = layer.delayMs == 0L && (layer.sourceEndMs == null || layer.fromMs < layer.sourceEndMs)
+                slot to key(slot) { sourceFrame(vm, (layer.file to layer.fromMs).takeIf { visible }, exact = true).value.takeIf { visible } }
             }
-            val mask = if (style.layout == null) maskImage(style, aspect) else null
+            val mask = if (style.layout == null && style.transitionBackground == null) maskImage(style, aspect) else null
             Triple(style, pictures, mask)
         }
     }
@@ -470,13 +553,46 @@ internal fun VideoCompositionStill(vm: CameraController, clip: ProjectClip, offs
         if (split == null) drawMovie(backdrop, full, clip.framing.copy(fit = clip.framing.fit ?: frame.fit))
         else {
             val (style, extras) = split
-            style.zones().forEachIndexed { index, zone ->
-                if (index == 0) drawMovie(backdrop, zone, style.baseFraming, cover = true)
-                else drawMovie(extras.getOrNull(index - 1), zone, style.extra.getOrNull(index - 1)?.framing ?: ClipFraming(FrameFit.FILL), cover = true)
+            val baseMotion = style.panelMotion(0, 0)
+            val progress = baseMotion.boundary
+            val zones = style.zones(progress ?: 1f)
+            if (style.splitBackground == SplitBackground.ORIGINAL && (baseMotion.keepBackdrop || style.splitFirstZone != null))
+                drawMovie(backdrop, full, clip.framing.copy(fit = clip.framing.fit ?: frame.fit))
+            val baseAlpha = baseMotion.opacity
+            if (baseAlpha > 0f && baseMotion.width > 0.001f) {
+                val zone = zones.first()
+                scale(baseMotion.width, 1f, Offset(size.width * (zone.left + zone.right) / 2f,
+                    size.height * (zone.top + zone.bottom) / 2f)) {
+                    drawMovie(if (style.splitFirstZone == null) backdrop else extras[0], zone,
+                        style.splitFirstZone?.framing ?: style.baseFraming, cover = true, alpha = baseAlpha)
+                }
+            }
+            if (progress != 0f) zones.drop(1).forEachIndexed { index, zone ->
+                val motion = style.panelMotion(0, index + 1)
+                if (motion.opacity <= 0f || motion.width <= 0.001f || zone.left >= zone.right || zone.top >= zone.bottom)
+                    return@forEachIndexed
+                scale(motion.width, 1f, Offset(size.width * (zone.left + zone.right) / 2f,
+                    size.height * (zone.top + zone.bottom) / 2f)) {
+                    drawMovie(extras[index + 1], zone, style.extra.getOrNull(index)?.framing ?: ClipFraming(FrameFit.FILL),
+                        cover = true, alpha = motion.opacity)
+                }
             }
         }
         samples.forEach { (style, extras, mask) ->
-            if (style.layout == null) drawMaskedMovie(extras.firstOrNull(), mask, style, full)
+            if (style.layout != null) return@forEach
+            val opacity = style.opacity * style.panelMotion(0, 0).opacity
+            val fill = style.transitionBackground
+            if (fill == null) drawMaskedMovie(extras[0], mask, style.copy(opacity = opacity), full)
+            else if (opacity > 0f && extras[0] != null) {
+                val paint = Paint().apply { alpha = opacity }
+                drawIntoCanvas { it.saveLayer(Rect(0f, 0f, size.width, size.height), paint) }
+                try {
+                    drawRect(Color(fill))
+                    drawMovie(extras[0], full, style.extra.first()?.framing ?: ClipFraming())
+                } finally {
+                    drawIntoCanvas { it.restore() }
+                }
+            }
         }
     }
 }
@@ -504,9 +620,13 @@ private fun DrawScope.drawMaskedMovie(image: ImageBitmap?, mask: ImageBitmap?, s
 }
 
 private fun DrawScope.drawMaskPicture(bitmap: ImageBitmap, viewport: VideoZone, framing: ClipFraming) {
+    val source = framing.crop?.takeUnless { it.isFull }?.let { crop ->
+        val (left, top, width, height) = crop.bitmapRect(bitmap)
+        android.graphics.Bitmap.createBitmap(bitmap.asAndroidBitmap(), left, top, width, height).asImageBitmap()
+    } ?: bitmap
     val w = size.width * (viewport.right - viewport.left)
     val h = size.height * (viewport.bottom - viewport.top)
-    val placement = framing.placement(bitmap.width.toFloat() / bitmap.height, w / h, FrameFit.FILL, cover = true)
+    val placement = framing.placement(source.width.toFloat() / source.height, w / h, FrameFit.FILL, cover = true)
     val imageWidth = w * placement.width
     val imageHeight = h * placement.height
     val x = viewport.left * size.width + w * ((1f - placement.width) / 2f + placement.x)
@@ -516,10 +636,10 @@ private fun DrawScope.drawMaskPicture(bitmap: ImageBitmap, viewport: VideoZone, 
     val right = if (placement.x + placement.width / 2 >= 0.49999f) size.width else x + imageWidth
     val bottom = if (placement.y + placement.height / 2 >= 0.49999f) size.height else y + imageHeight
     val matrix = android.graphics.Matrix().apply {
-        setScale(imageWidth / bitmap.width, imageHeight / bitmap.height)
+        setScale(imageWidth / source.width, imageHeight / source.height)
         postTranslate(x, y)
     }
-    val bitmapShader = android.graphics.BitmapShader(bitmap.asAndroidBitmap(), android.graphics.Shader.TileMode.CLAMP,
+    val bitmapShader = android.graphics.BitmapShader(source.asAndroidBitmap(), android.graphics.Shader.TileMode.CLAMP,
         android.graphics.Shader.TileMode.CLAMP).apply { setLocalMatrix(matrix) }
     val paint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG).apply { shader = bitmapShader }
     drawIntoCanvas { it.nativeCanvas.drawRect(left, top, right, bottom, paint) }
@@ -570,16 +690,23 @@ private fun VideoZone.path(w: Float, h: Float) = Path().apply {
     }
 }
 
-private fun DrawScope.drawMovie(bitmap: ImageBitmap?, zone: VideoZone, framing: ClipFraming, cover: Boolean = false) {
+private fun DrawScope.drawMovie(bitmap: ImageBitmap?, zone: VideoZone, framing: ClipFraming, cover: Boolean = false,
+                                alpha: Float = 1f) {
     bitmap ?: return
     val w = size.width * (zone.right - zone.left)
     val h = size.height * (zone.bottom - zone.top)
-    val placement = framing.placement(bitmap.width.toFloat() / bitmap.height, w / h, FrameFit.FILL, cover)
+    val crop = framing.crop
+    val sourceRect = crop?.bitmapRect(bitmap)
+    val sourceAspect = bitmap.width.toFloat() / bitmap.height
+    val placement = framing.placement(crop?.aspect(sourceAspect) ?: sourceAspect, w / h, FrameFit.FILL, cover)
     val x = zone.left * size.width + w * ((1f - placement.width) / 2f + placement.x)
     val y = zone.top * size.height + h * ((1f - placement.height) / 2f + placement.y)
     clipPath(zone.path(size.width, size.height)) {
-        drawImage(bitmap, dstOffset = IntOffset(x.roundToInt(), y.roundToInt()),
-            dstSize = IntSize((w * placement.width).roundToInt().coerceAtLeast(1), (h * placement.height).roundToInt().coerceAtLeast(1)))
+        drawImage(bitmap, srcOffset = IntOffset(sourceRect?.left ?: 0, sourceRect?.top ?: 0),
+            srcSize = IntSize(sourceRect?.width ?: bitmap.width, sourceRect?.height ?: bitmap.height),
+            dstOffset = IntOffset(x.roundToInt(), y.roundToInt()),
+            dstSize = IntSize((w * placement.width).roundToInt().coerceAtLeast(1), (h * placement.height).roundToInt().coerceAtLeast(1)),
+            alpha = alpha)
     }
 }
 

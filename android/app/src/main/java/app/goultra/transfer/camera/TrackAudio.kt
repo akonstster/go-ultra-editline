@@ -56,14 +56,19 @@ object TrackAudio {
         context: Context,
         uri: Uri,
         mode: AudioAnalysisMode = AudioAnalysisMode.AUTO,
+        deepTempo: Boolean = false,
+        tempoOnly: Boolean = false,
         onStage: (Stage) -> Unit = {},
-    ): Found? = analyse(runCatching { ProjectPcmCache.of(context).open(uri.toString()) }.getOrNull(), mode, onStage)
+    ): Found? = analyse(runCatching { ProjectPcmCache.of(context).open(uri.toString()) }.getOrNull(),
+        mode, deepTempo, tempoOnly, onStage)
 
     /** A file already on the phone (a debug probe, a downloaded copy): no SAF permission, the player's own path. */
     internal fun analyse(file: File): Found? =
-        analyse(runCatching { ClipAudio.openPcm { it.setDataSource(file.absolutePath) } }.getOrNull(), AudioAnalysisMode.AUTO) {}
+        analyse(runCatching { ClipAudio.openPcm { it.setDataSource(file.absolutePath) } }.getOrNull(),
+            AudioAnalysisMode.AUTO, false, false) {}
 
-    private fun analyse(reader: ClipAudio.PcmSource?, mode: AudioAnalysisMode, onStage: (Stage) -> Unit): Found? {
+    private fun analyse(reader: ClipAudio.PcmSource?, mode: AudioAnalysisMode, deepTempo: Boolean,
+                        tempoOnly: Boolean, onStage: (Stage) -> Unit): Found? {
         if (reader == null) return null
         try {
             val step = (reader.rate.toDouble() / RATE).roundToInt().coerceAtLeast(1)
@@ -86,17 +91,18 @@ object TrackAudio {
                 if (heardAt == 0) return
                 val offset = analysedFrames * 1000 / rate
                 val samples = if (heardAt == heard.size) heard else heard.copyOf(heardAt)
-                val grid = if (mode == AudioAnalysisMode.SPEECH) null else {
+                val grid = if (!tempoOnly && mode == AudioAnalysisMode.SPEECH) null else {
                     onStage(Stage.FINDING_BEATS)
-                    BeatGrid.detectDrifting(samples, rate)
+                    BeatGrid.detectDrifting(samples, rate, deepTempo)
                 }
-                onStage(Stage.FINDING_ACCENTS)
-                val accents = AudioAccents.analyse(samples, rate, grid, mode)
-                val usedGrid = grid.takeUnless { accents.mode == AudioAnalysisMode.SPEECH }
+                if (!tempoOnly) onStage(Stage.FINDING_ACCENTS)
+                val accents = if (tempoOnly) null else AudioAccents.analyse(samples, rate, grid, mode)
+                val usedGrid = grid.takeUnless { accents?.mode == AudioAnalysisMode.SPEECH }
                 val profile = BeatGrid.profile(samples, rate, usedGrid, detectDrops = false)
                 beats += usedGrid?.beats.orEmpty().map { offset + it }
-                drops += accents.drops.map { offset + it }
-                modes[accents.mode] = modes.getOrDefault(accents.mode, 0L) + heardAt
+                drops += accents?.drops.orEmpty().map { offset + it }
+                val detected = accents?.mode ?: mode
+                modes[detected] = modes.getOrDefault(detected, 0L) + heardAt
                 profile?.let {
                     energy += it.energy.toList()
                     confidence += it.confidence * heardAt

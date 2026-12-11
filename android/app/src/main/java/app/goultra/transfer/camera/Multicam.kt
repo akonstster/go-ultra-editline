@@ -47,6 +47,9 @@ data class MulticamCutaway(val file: String, val atMs: Long, val fromMs: Long, v
 }
 
 enum class CutawayMode { ACCENTS, FILL_GAPS, MANUAL }
+enum class CameraRole { AUTO, PRIMARY, BACKUP, ACCENT }
+enum class ShotSize { UNSPECIFIED, WIDE, MEDIUM, CLOSE }
+data class CameraPlan(val role: CameraRole = CameraRole.AUTO, val size: ShotSize = ShotSize.UNSPECIFIED)
 
 /** Switches use reference time. Each take maps its own source range onto that timeline. */
 data class Multicam(
@@ -57,6 +60,7 @@ data class Multicam(
     val manualCuts: Set<Long> = emptySet(),
     val cutaways: List<MulticamCutaway> = emptyList(),
     val lockedShots: List<LongRange> = emptyList(),
+    val splitCuts: Set<Long> = emptySet(),
 ) {
     val cameras: List<Int> get() = takes.map { it.camera }.distinct().sorted()
     val durationMs: Long get() = maxOf(referenceLengthMs, takes.filterNot { it.needsReview }.mapNotNull { it.endMs }.maxOrNull() ?: 0)
@@ -71,7 +75,7 @@ data class Multicam(
         val audible = selected.copy(startMs = start, needsReview = false)
         return copy(referenceFile = selected.file, referenceLengthMs = layoutMs,
             takes = listOf(audible) + sameCamera, switches = emptyMap(), manualCuts = emptySet(),
-            cutaways = emptyList(), lockedShots = emptyList())
+            cutaways = emptyList(), lockedShots = emptyList(), splitCuts = emptySet())
             .clips(auditionFile = selected.id, fromMs = fromMs, untilMs = untilMs)
     }
 
@@ -130,6 +134,15 @@ data class Multicam(
         return withCutaway(cut, moved)
     }
 
+    internal fun applyCutawayDrag(cut: MulticamCutaway, edited: MulticamCutaway, from: Long, until: Long): Multicam? {
+        if (cut !in cutaways || edited.file != cut.file || edited.lengthMs < 100L ||
+            edited.atMs < from || edited.endMs > until ||
+            cutaways.any { it != cut && it.atMs < edited.endMs && it.endMs > edited.atMs } ||
+            takes.none { it.cutaway && it.file == edited.file && edited.fromMs >= it.sourceFromMs &&
+                edited.fromMs + edited.lengthMs <= it.sourceFromMs + it.lengthMs }) return null
+        return withCutaway(cut, edited.copy(manual = true))
+    }
+
     fun trimCutaway(cut: MulticamCutaway, source: LongRange, fromMs: Long, untilMs: Long): Multicam? {
         val length = source.last - source.first + 1L
         if (cut !in cutaways || length < 100L || cut.atMs < fromMs || cut.atMs + length > untilMs ||
@@ -153,6 +166,8 @@ data class Multicam(
     }
 
     fun withMembers(members: List<MulticamTake>): Multicam {
+        if (members.isEmpty()) return copy(takes = emptyList(), switches = emptyMap(), manualCuts = emptySet(),
+            cutaways = emptyList(), lockedShots = emptyList(), splitCuts = emptySet())
         val requested = members.associateBy { it.file }
         val kept = takes.filter { it.file in requested }.map { old ->
             val next = requested.getValue(old.file)
@@ -197,7 +212,7 @@ data class Multicam(
         }
         val inserts = cutaways.filter { item -> placements.any { it.cutaway && it.file == item.file } }
         return Multicam(reference, lengthMs, placements, retainedSwitches, manualCuts.intersect(retainedSwitches.keys),
-            inserts, retainedLocks(retainedSwitches))
+            inserts, retainedLocks(retainedSwitches), splitCuts)
     }
 
     private fun retainedLocks(kept: Map<Long, Int>): List<LongRange> =
@@ -262,6 +277,7 @@ data class Multicam(
                 put(JSONObject().put("at", at).put("camera", camera).put("manual", at in manualCuts))
             }
         })
+        if (splitCuts.isNotEmpty()) put("splitCuts", JSONArray().apply { splitCuts.sorted().forEach { put(it) } })
         if (lockedShots.isNotEmpty()) put("lockedShots", JSONArray().apply {
             lockedShots.forEach { range -> put(JSONObject().put("from", range.first).put("until", range.last + 1L)) }
         })
@@ -279,7 +295,7 @@ data class Multicam(
         val usable = takes.filter { !it.cutaway && !it.needsReview && it.startMs != null && it.lengthMs > 0 }
         val inserts = cutaways.filter { it.atMs < untilMs && it.endMs > fromMs }
         val lockedEdges = lockedShots.flatMap { listOf(it.first, it.last + 1L) }.toSet()
-        val boundaries = (listOf(fromMs, untilMs) + switches.keys + lockedEdges +
+        val boundaries = (listOf(fromMs, untilMs) + switches.keys + manualCuts + splitCuts + lockedEdges +
             usable.flatMap { listOfNotNull(it.startMs, it.endMs) } + inserts.flatMap { listOf(it.atMs, it.endMs) })
             .filter { it in fromMs..untilMs }.distinct().sorted()
         val changes = switches.toSortedMap()
@@ -308,9 +324,12 @@ data class Multicam(
                 else -> ProjectClip(source.file, from, from + stop - start, auto = automatic)
             }
             val last = out.lastOrNull()
-            if (!preserveBoundaries && (insert != null || start !in lockedEdges) && previousInsert == insert &&
-                last != null && last.file == clip.file && last.muteSource == clip.muteSource &&
-                (last.toMs == clip.fromMs || clip.file == GAP_FILE)) {
+            val sameGap = last?.file == GAP_FILE && clip.file == GAP_FILE
+            val merge = !preserveBoundaries && start !in splitCuts &&
+                (insert != null || start !in lockedEdges && start !in manualCuts)
+            if ((sameGap || merge) && previousInsert == insert && last != null &&
+                last.file == clip.file && last.muteSource == clip.muteSource &&
+                (last.toMs == clip.fromMs || sameGap)) {
                 out[out.lastIndex] = last.copy(toMs = last.toMs + clip.durationMs)
             } else {
                 out += clip
@@ -322,9 +341,9 @@ data class Multicam(
 
     data class Shot(val start: Long, val end: Long, val file: String, val camera: Int?)
 
-    fun shots(from: Long, until: Long): List<Shot> {
+    fun shots(from: Long, until: Long, preserveBoundaries: Boolean = false): List<Shot> {
         var start = from
-        return clips(fromMs = from, untilMs = until).map { clip ->
+        return clips(fromMs = from, untilMs = until, preserveBoundaries = preserveBoundaries).map { clip ->
             Shot(start, start + clip.durationMs, clip.file, takes.firstOrNull { it.file == clip.file }?.camera)
                 .also { start = it.end }
         }
@@ -336,12 +355,38 @@ data class Multicam(
     fun anglesFor(from: Long, until: Long): List<Int> =
         takes.filter { it.covers(from, until) }.map { it.camera }.distinct().sorted()
 
-    internal fun cutAt(shot: Shot, at: Long): Pair<Int, Long>? {
-        if (at - shot.start < 100L || shot.end - at < 100L) return null
-        return takes.asSequence().filter { it.camera != shot.camera && it.available(at) }
-            .map { it.camera to minOf(shot.end, checkNotNull(it.endMs)) }
-            .filter { (_, end) -> end - at >= 100L && (end == shot.end || shot.end - end >= 100L) }
-            .maxByOrNull { it.second }
+    internal fun splitShot(shot: Shot, at: Long): Multicam? {
+        if (shot.file == GAP_FILE || at - shot.start < 100L || shot.end - at < 100L || at in splitCuts) return null
+        return copy(splitCuts = splitCuts + at)
+    }
+
+    /** Join only when removing the boundary gives the same continuous source on both sides. */
+    internal fun joinShots(left: Shot, right: Shot, from: Long, until: Long): Multicam? {
+        val edge = right.start
+        if (left.end != edge || left.file != right.file || left.file == GAP_FILE || left.camera != right.camera)
+            return null
+        val touching = lockedShots.filter { it.first == edge || it.last + 1 == edge }
+        val mergedLock = touching.takeIf { it.isNotEmpty() }?.let { ranges ->
+            minOf(left.start, ranges.minOf { it.first })..maxOf(right.end - 1, ranges.maxOf { it.last })
+        }
+        val wanted = copy(switches = switches - edge, manualCuts = manualCuts - edge, splitCuts = splitCuts - edge,
+            lockedShots = (lockedShots - touching.toSet() + listOfNotNull(mergedLock)).sortedBy { it.first })
+        if (wanted == this) return null
+        var position = from
+        val joined = wanted.clips(fromMs = from, untilMs = until).firstOrNull { clip ->
+            val start = position
+            position += clip.durationMs
+            clip.file == left.file && start <= left.start && position >= right.end
+        } ?: return null
+        val joinedStart = position - joined.durationMs
+        position = from
+        val unchanged = clips(fromMs = from, untilMs = until).all { clip ->
+            val start = position
+            position += clip.durationMs
+            if (start >= right.end || position <= left.start) true
+            else clip.file == joined.file && clip.fromMs - start == joined.fromMs - joinedStart
+        }
+        return wanted.takeIf { unchanged }
     }
 
     fun replaceShot(from: Long, until: Long, camera: Int): Multicam? {
@@ -351,6 +396,10 @@ data class Multicam(
 
     fun roll(left: Shot, right: Shot, at: Long): Multicam? {
         if (left.end != right.start || at - left.start < 100L || right.end - at < 100L) return null
+        if (right.start in splitCuts && left.file == right.file && left.camera == right.camera) {
+            val joined = joinShots(left, right, left.start, right.end) ?: return null
+            return joined.copy(splitCuts = joined.splitCuts + at)
+        }
         val before = cutaways.firstOrNull { it.endMs == left.end && it.atMs <= left.start && it.file == left.file }
         val after = cutaways.firstOrNull { it.atMs == right.start && it.endMs >= right.end && it.file == right.file }
         if (before != null || after != null) return rollCutaways(left, right, at, before, after)
@@ -363,7 +412,7 @@ data class Multicam(
     }
 
     fun isCutBoundary(left: Shot, right: Shot): Boolean =
-        left.camera != null && right.camera != null && left.camera != right.camera ||
+        right.start in splitCuts || left.camera != null && right.camera != null && left.camera != right.camera ||
             cutaways.any { it.endMs == left.end && it.file == left.file || it.atMs == right.start && it.file == right.file }
 
     private fun rollCutaways(left: Shot, right: Shot, at: Long,
@@ -408,6 +457,7 @@ data class Multicam(
         }
         return copy(switches = remaining + edits + boundary,
             manualCuts = manualCuts.filterNot { it in from until until }.toSet() + edits.keys,
+            splitCuts = splitCuts.filterNot { it > from && it < until }.toSet(),
             lockedShots = (preserved + listOf(from until until)).sortedBy { it.first },
             cutaways = cutaways.flatMap { cut ->
                 if (cut.atMs >= until || cut.endMs <= from) listOf(cut)
@@ -440,7 +490,8 @@ data class Multicam(
     }
 
     private fun planCutaways(slots: List<Montage.Slot>, mode: CutawayMode, drops: Set<Long>,
-                             manualRanges: List<LongRange>, manualInserts: List<MulticamCutaway>): List<MulticamCutaway> {
+                             manualRanges: List<LongRange>, manualInserts: List<MulticamCutaway>,
+                             periodicAccents: Boolean): List<MulticamCutaway> {
         val pool = takes.filter { it.cutaway && it.lengthMs >= 500L }
         if (pool.isEmpty() || mode == CutawayMode.MANUAL) return manualInserts
         val scenes = pool.map(MulticamTake::sceneRanges)
@@ -486,7 +537,8 @@ data class Multicam(
             val blocked = protected + free(from, until, coverage)
             val candidates = slots.mapIndexedNotNull { index, slot ->
                 val at = slot.startMs
-                if (at < maxOf(openingEnd, firstCamera + 1_000L) || (index % 3 != 1 && at !in drops)) return@mapIndexedNotNull null
+                if (at < maxOf(openingEnd, firstCamera + 1_000L) ||
+                    (at !in drops && (!periodicAccents || index % 3 != 1))) return@mapIndexedNotNull null
                 val available = free(at, slot.endMs, blocked).firstOrNull() ?: return@mapIndexedNotNull null
                 available.takeIf { it.first == at && it.last - at + 1 >= 1_000L }
             }.sortedWith(compareBy<LongRange> { it.first !in drops }.thenBy { it.first })
@@ -500,8 +552,15 @@ data class Multicam(
     }
 
     fun autoSwitch(slots: List<Montage.Slot>, alternateOften: Boolean = true,
-                   cutawayMode: CutawayMode = CutawayMode.ACCENTS, drops: Set<Long> = emptySet()): Multicam {
+                   cutawayMode: CutawayMode = CutawayMode.ACCENTS, drops: Set<Long> = emptySet(),
+                   cameraPlans: Map<Int, CameraPlan> = emptyMap()): Multicam {
         if (slots.isEmpty()) return this
+        val usable = takes.filter { !it.cutaway && !it.needsReview && it.startMs != null && it.lengthMs > 0 }
+        val plans = cameraPlans.filter { (camera, plan) -> plan != CameraPlan() && usable.any { it.camera == camera } }
+        val coverageEdges = java.util.TreeSet<Long>()
+        if (plans.isNotEmpty()) usable.forEach { take -> coverageEdges.addAll(listOfNotNull(take.startMs, take.endMs)) }
+        val accents = if (plans.values.any { it.role == CameraRole.ACCENT }) java.util.TreeSet(drops)
+            else java.util.TreeSet<Long>()
         // Old projects only saved switch points, including generated returns. Keep these points and resume at the next slot.
         val legacyRanges = manualCuts.filterNot { at -> lockedShots.any { at in it } }.mapNotNull { at ->
             slots.firstOrNull { at >= it.startMs && at < it.endMs }?.let { at until it.endMs }
@@ -515,30 +574,46 @@ data class Multicam(
         }
         val manualInserts = cutaways.filter { it.manual }
         val protected = manualRanges + manualInserts.map { it.atMs until it.endMs }
-        val inserts = planCutaways(slots, cutawayMode, drops, manualRanges, manualInserts)
+        val syncedAccents = mutableListOf<LongRange>()
         var previous: Int? = null
         val choices = buildMap {
             for ((index, slot) in slots.withIndex()) {
-                val edges = listOf(slot.startMs) + manualEdges.subSet(slot.startMs, false, slot.endMs, false) + slot.endMs
+                val windows = accents.subSet(slot.startMs, true, slot.endMs, false).map { drop ->
+                    drop until minOf(slot.endMs, drop + 2_500L)
+                }
+                val edges = java.util.TreeSet<Long>().apply {
+                    add(slot.startMs)
+                    add(slot.endMs)
+                    addAll(manualEdges.subSet(slot.startMs, false, slot.endMs, false))
+                    addAll(coverageEdges.subSet(slot.startMs, false, slot.endMs, false))
+                    windows.forEach { add(it.first); add(it.last + 1L) }
+                }
                 for ((at, end) in edges.zipWithNext()) {
                     if (manualRanges.any { at in it }) {
                         previous = manualSwitches.floorEntry(at)?.value ?: previous
                         continue
                     }
-                    val active = takes.filter { it.available(at) }
+                    val active = usable.filter { it.available(at) }
                     val full = active.filter { (it.endMs ?: 0L) >= end }.ifEmpty { active }
-                    val retained = if (!alternateOften && index % 2 == 1) full.firstOrNull { it.camera == previous } else null
-                    val next = retained ?: full.firstOrNull { it.camera != previous && it.file == referenceFile }
-                        ?: full.filter { it.camera != previous }.maxByOrNull { it.endMs ?: 0L }
-                        ?: full.firstOrNull()
+                    val accent = windows.any { at in it }
+                    val next = if (plans.isEmpty()) {
+                        val retained = if (!alternateOften && index % 2 == 1) full.firstOrNull { it.camera == previous } else null
+                        retained ?: full.firstOrNull { it.camera != previous && it.file == referenceFile }
+                            ?: full.filter { it.camera != previous }.maxByOrNull { it.endMs ?: 0L }
+                            ?: full.firstOrNull()
+                    } else preferredTake(full, plans, previous, index, at == slot.startMs, accent, alternateOften)
                     if (next != null) {
+                        if (accent && plans[next.camera]?.role == CameraRole.ACCENT) syncedAccents += at until end
                         previous = next.camera
                         put(at, next.camera)
                     }
                 }
             }
         }
+        val inserts = planCutaways(slots, cutawayMode, drops, manualRanges + syncedAccents, manualInserts,
+            periodicAccents = plans.values.none { it.role == CameraRole.PRIMARY })
         val result = copy(switches = choices + manualSwitches, cutaways = inserts)
+        if (plans.isNotEmpty()) return result
         val from = slots.firstOrNull()?.startMs ?: return result
         val until = slots.last().endMs
         val only = result.shots(from, until).singleOrNull() ?: return result
@@ -557,6 +632,43 @@ data class Multicam(
         val (camera, range) = change
         val restore = if (range.last + 1 < until) mapOf(range.last + 1 to only.camera) else emptyMap()
         return result.copy(switches = result.switches.filterKeys { it !in range } + (range.first to camera) + restore)
+    }
+
+    private fun preferredTake(available: List<MulticamTake>, plans: Map<Int, CameraPlan>, previous: Int?,
+                              slot: Int, atSlotStart: Boolean, accent: Boolean, alternateOften: Boolean): MulticamTake? {
+        fun role(take: MulticamTake) = plans[take.camera]?.role ?: CameraRole.AUTO
+        fun size(take: MulticamTake) = plans[take.camera]?.size ?: ShotSize.UNSPECIFIED
+        val primary = available.filter { role(it) == CameraRole.PRIMARY }
+        val regular = available.filter { role(it) == CameraRole.AUTO }
+        val accents = available.filter { role(it) == CameraRole.ACCENT }
+        val backups = available.filter { role(it) == CameraRole.BACKUP }
+        val candidates = when {
+            accent && accents.isNotEmpty() -> accents
+            primary.isNotEmpty() -> primary
+            regular.isNotEmpty() -> regular
+            backups.isNotEmpty() -> backups
+            else -> available
+        }
+        val sustaining = !accent && (primary.isNotEmpty() || regular.isEmpty() || !atSlotStart ||
+            !alternateOften && slot % 2 == 1)
+        if (sustaining) candidates.firstOrNull { it.camera == previous }?.let { return it }
+        val previousSize = plans[previous]?.size ?: ShotSize.UNSPECIFIED
+        fun rank(take: MulticamTake): Int = when {
+            accent -> when (size(take)) {
+                ShotSize.CLOSE -> 0
+                ShotSize.MEDIUM -> 1
+                ShotSize.WIDE -> 2
+                ShotSize.UNSPECIFIED -> 3
+            }
+            previous == null -> if (size(take) == ShotSize.WIDE) 0 else 1
+            previousSize == ShotSize.UNSPECIFIED || size(take) == ShotSize.UNSPECIFIED -> 1
+            size(take) != previousSize -> 0
+            else -> 2
+        }
+        return candidates.minWithOrNull(compareBy<MulticamTake> { rank(it) }
+            .thenBy { !sustaining && it.camera == previous }
+            .thenByDescending { it.endMs ?: 0L }
+            .thenBy { it.camera })
     }
 
     companion object {
@@ -618,7 +730,11 @@ data class Multicam(
                 val until = item.optLong("until", -1L)
                 if (from >= 0L && until > from && from in switches) from until until else null
             }.sortedBy { it.first }
-            return Multicam(reference, length, clips, switches, manual, cutaways, lockedShots)
+            val storedSplits = o.optJSONArray("splitCuts")
+            val splitCuts = (0 until (storedSplits?.length() ?: 0)).mapNotNull { i ->
+                storedSplits?.optLong(i, -1L)?.takeIf { it > 0L }
+            }.toSet()
+            return Multicam(reference, length, clips, switches, manual, cutaways, lockedShots, splitCuts)
         }
     }
 }

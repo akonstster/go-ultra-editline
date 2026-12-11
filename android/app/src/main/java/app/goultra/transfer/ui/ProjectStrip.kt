@@ -84,6 +84,7 @@ import app.goultra.transfer.camera.CameraFile
 import app.goultra.transfer.camera.Project
 import androidx.compose.ui.text.style.TextOverflow
 import app.goultra.transfer.camera.ProjectClip
+import app.goultra.transfer.camera.ProjectBranding
 
 /**
  * The strip's geometry at a scale [k] (1 = as it is, [CARRY_SCALE] = a card carried): where a slot's middle is drawn
@@ -471,10 +472,18 @@ private fun ClipCard(
 ) {
     var confirming by remember { mutableStateOf(false) }
     var askingLength by remember { mutableStateOf(false) }
-    val thumb by produceState<ImageBitmap?>(null, clip.file, clip.fromMs, clip.role) {
-        value = file?.let {
-            // A photo is not a video with a frame at a time: it has its own tile picture.
-            if (clip.role == ProjectClip.Role.STILL) vm.thumbnail(it) else vm.timelineFrame(it, clip.fromMs, keep = true)
+    val group = p.groupForCard(clip.file)
+    val master = group?.let(p::masterFor)
+    val firstShot = remember(group?.montage, master?.fromMs, master?.sourceEndMs) {
+        if (group == null || master == null) null else
+            group.montage.clips(fromMs = master.fromMs, untilMs = master.sourceEndMs)
+                .firstOrNull { it.file != app.goultra.transfer.camera.Multicam.GAP_FILE }
+    }
+    val poster = firstShot ?: clip
+    val posterFile = firstShot?.let { vm.projectFile(it.file) ?: vm.offlineFile(it.file) } ?: file
+    val thumb by produceState<ImageBitmap?>(null, posterFile, poster.fromMs, poster.role) {
+        value = posterFile?.let {
+            if (poster.role == ProjectClip.Role.STILL) vm.thumbnail(it) else vm.timelineFrame(it, poster.fromMs, keep = true)
         }
     }
     Column(Modifier.width(width)) {
@@ -487,7 +496,8 @@ private fun ClipCard(
             thumb?.let { Image(it, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
             Row(Modifier.align(Alignment.BottomStart).padding(2.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    if (clip.role == ProjectClip.Role.STILL)
+                    if (clip.file == ProjectBranding.ENDING) tr("Финал · 1,5 с", "Ending · 1.5 s")
+                    else if (clip.role == ProjectClip.Role.STILL)
                         // A dot, not the phone's comma: the number is the one the slider sets, in every language.
                         tr("%s с", "%s s").format("%.1f".format(java.util.Locale.US, clip.durationMs / 1000f).trimEnd('0').trimEnd('.'))
                     else formatDuration((clip.durationMs / 1000).toInt()),
@@ -512,10 +522,11 @@ private fun ClipCard(
                     )
                 }
             }
-            p.groupForCard(clip.file)?.let { group ->
-                Text(group.name.ifBlank { tr("Мультикам", "Multicam") },
-                    Modifier.align(Alignment.Center).padding(horizontal = 6.dp),
-                    color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelMedium,
+            group?.let {
+                Text(it.name.ifBlank { tr("Мультикам", "Multicam") },
+                    Modifier.align(Alignment.Center).padding(horizontal = 6.dp)
+                        .background(Color(0x99000000), RoundedCornerShape(3.dp)).padding(horizontal = 4.dp),
+                    color = Color.White, style = MaterialTheme.typography.labelMedium,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (p.baseFile == clip.file) {
@@ -524,7 +535,7 @@ private fun ClipCard(
             // The pencil on the left, the cross on the right: opposite corners, so neither is hit by accident — and each
             // of them is a good third of a card, since a card of the strip is small and a finger is not (asked for on
             // the phone, 07.11: at 20 dp the pencil and the cross could not be hit at all).
-            IconButton({
+            if (!ProjectBranding.isGenerated(clip.file)) IconButton({
                 if (p.usesLocalPieceEdits && clip.role == ProjectClip.Role.STILL &&
                     app.goultra.transfer.camera.ProjectSolid.colour(clip.file) == null) askingLength = true
                 else onEdit()

@@ -24,6 +24,7 @@ import androidx.media3.effect.GlShaderProgram
 import app.goultra.transfer.camera.FrameFit
 import app.goultra.transfer.camera.VideoLayer
 import app.goultra.transfer.camera.VideoLayers
+import app.goultra.transfer.camera.panelMotion
 import app.goultra.transfer.camera.VideoMask
 import app.goultra.transfer.camera.VideoZone
 import app.goultra.transfer.camera.placement
@@ -186,11 +187,16 @@ private class LayerPainter : AutoCloseable {
     }
 
     fun draw(input: Int, source: LayerDecoder, graded: Int?, layer: VideoLayer, controls: VideoLayers,
-             zone: VideoZone, aspect: Float) {
-        val viewport = layerViewport(controls, zone)
-        val placement = layer.framing.placement(source.aspect,
-            aspect * (viewport.right - viewport.left) / (viewport.bottom - viewport.top), FrameFit.FILL, cover = true)
-        val mask = controls.layout == null
+             zone: VideoZone, aspect: Float, slot: Int, elapsedMs: Long) {
+        val motion = controls.panelMotion(elapsedMs, slot)
+        val geometry = motion.boundary?.let { controls.zones(it)[slot] } ?: zone
+        val viewport = layerViewport(controls, geometry)
+        val crop = layer.framing.crop
+        val transitionBackground = controls.transitionBackground
+        val placement = layer.framing.placement(crop?.aspect(source.aspect) ?: source.aspect,
+            aspect * (viewport.right - viewport.left).coerceAtLeast(0.0001f) /
+                (viewport.bottom - viewport.top).coerceAtLeast(0.0001f), FrameFit.FILL, cover = transitionBackground == null)
+        val mask = controls.layout == null && transitionBackground == null
         program.use()
         program.setSamplerTexIdUniform("uBase", input, 0)
         program.setSamplerTexIdUniform("uLayer", source.texture, 1)
@@ -199,20 +205,27 @@ private class LayerPainter : AutoCloseable {
         program.setFloatsUniform("uTransform", source.matrix)
         program.setIntUniform("uRotation", source.rotation / 90)
         program.setFloatUniform("uAspect", aspect)
-        program.setFloatsUniform("uZone", floatArrayOf(zone.left, zone.top, zone.right, zone.bottom))
+        program.setFloatsUniform("uZone", floatArrayOf(geometry.left, geometry.top, geometry.right, geometry.bottom))
         for (i in 0..1) {
-            val plane = zone.planes.getOrNull(i)
+            val plane = geometry.planes.getOrNull(i)
             program.setFloatsUniform("uPlane$i", floatArrayOf(plane?.x ?: 0f, plane?.y ?: 0f, plane?.limit ?: 1f))
         }
         program.setFloatsUniform("uMask", floatArrayOf(controls.x, controls.y, controls.width / 2f, controls.height / 2f))
+        val fill = transitionBackground ?: 0
+        program.setIntUniform("uFillBars", if (transitionBackground == null) 0 else 1)
+        program.setFloatsUniform("uBarColour", floatArrayOf(((fill ushr 16) and 255) / 255f,
+            ((fill ushr 8) and 255) / 255f, (fill and 255) / 255f))
         program.setIntUniform("uShape", if (mask) controls.mask.ordinal else -1)
         program.setFloatUniform("uFeather", controls.feather)
         program.setIntUniform("uOvalTurned", if (controls.ovalTurned) 1 else 0)
-        program.setFloatUniform("uOpacity", if (mask) controls.opacity else 1f)
+        val collapsed = motion.boundary == 0f && slot > 0 || geometry.left >= geometry.right || geometry.top >= geometry.bottom
+        program.setFloatUniform("uOpacity", if (collapsed) 0f else motion.opacity * (if (mask) controls.opacity else 1f))
+        program.setFloatUniform("uPanelWidth", motion.width)
         program.setIntUniform("uInvert", if (mask && controls.invert) 1 else 0)
         program.setIntUniform("uBlend", if (mask) controls.blend.ordinal else 0)
         program.setFloatsUniform("uViewport", floatArrayOf(viewport.left, viewport.top, viewport.right, viewport.bottom))
         program.setFloatsUniform("uPlacement", floatArrayOf(placement.width, placement.height, placement.x, placement.y))
+        program.setFloatsUniform("uCrop", floatArrayOf(crop?.left ?: 0f, crop?.top ?: 0f, crop?.width ?: 1f, crop?.height ?: 1f))
         program.bindAttributesAndUniforms()
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
@@ -228,6 +241,7 @@ internal class VideoLayerEffect(
     private val zone: VideoZone,
     private val colour: List<ColorStep> = emptyList(),
     private val colourMaxSide: Int,
+    private val slot: Int = 0,
 ) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
         object : BaseGlShaderProgram(useHdr, 1) {
@@ -251,7 +265,8 @@ internal class VideoLayerEffect(
                     val pass = colourPass ?: LayerColourPass(source, colour, colourMaxSide, useHdr).also { colourPass = it }
                     pass.draw(source, target)
                 }
-                painter.draw(inputTexId, source, graded, layer, controls, zone, aspect)
+                painter.draw(inputTexId, source, graded, layer, controls, zone, aspect, slot,
+                    (presentationTimeUs - firstTime).coerceAtLeast(0L) / 1000L)
             }
 
             override fun release() {
@@ -265,7 +280,7 @@ internal class VideoLayerEffect(
 }
 
 internal data class LiveLayerPicture(val layer: VideoLayer, val style: VideoLayers, val zone: VideoZone,
-                                     val movie: LayerMovie, val colour: List<ColorStep>)
+                                     val movie: LayerMovie, val colour: List<ColorStep>, val slot: Int = 0)
 
 internal data class LiveLayerWindow(val startUs: Long, val pictures: List<LiveLayerPicture?>)
 
@@ -419,6 +434,7 @@ internal class LiveCompositionLayers(private val windows: List<LiveLayerWindow>,
                 val index = if (found >= 0) found else -found - 2
                 val window = windows.getOrNull(index)
                 val pictures = window?.pictures.orEmpty()
+                val elapsedMs = if (index >= 0) (presentationTimeUs - starts[index]).coerceAtLeast(0L) / 1000L else 0L
                 val expired = inputs.keys.filter { slot -> pictures.getOrNull(slot)?.movie !== inputs[slot]?.first }
                 expired.forEach { inputs.remove(it)?.second?.close() }
                 val ready = pictures.mapIndexedNotNull { slot, picture ->
@@ -439,13 +455,13 @@ internal class LiveCompositionLayers(private val windows: List<LiveLayerWindow>,
                 }
                 if (ready.size == 1) {
                     val (picture, input) = ready.single()
-                    painter.draw(inputTexId, input.decoder, input.gradedTexture(), picture.layer, picture.style, picture.zone, aspect)
+                    painter.draw(inputTexId, input.decoder, input.gradedTexture(), picture.layer, picture.style, picture.zone, aspect, picture.slot, elapsedMs)
                     return
                 }
                 val targets = buffers ?: LayerTargets(width, height, useHdr).also { buffers = it }
                 targets.draw(inputTexId, ready.size) { texture, pass ->
                     val (picture, input) = ready[pass]
-                    painter.draw(texture, input.decoder, input.gradedTexture(), picture.layer, picture.style, picture.zone, aspect)
+                    painter.draw(texture, input.decoder, input.gradedTexture(), picture.layer, picture.style, picture.zone, aspect, picture.slot, elapsedMs)
                 }
             }
 
@@ -614,16 +630,23 @@ uniform sampler2D uBase;
 uniform samplerExternalOES uLayer;
 uniform sampler2D uGraded;
 uniform mat4 uTransform;
-uniform vec4 uZone, uViewport, uPlacement, uMask;
+uniform vec4 uZone, uViewport, uPlacement, uMask, uCrop;
 uniform vec3 uPlane0, uPlane1;
 uniform float uFeather, uOpacity, uAspect;
-uniform int uShape, uInvert, uBlend, uRotation, uUseGrade, uOvalTurned;
+uniform float uPanelWidth;
+uniform int uShape, uInvert, uBlend, uRotation, uUseGrade, uOvalTurned, uFillBars;
+uniform vec3 uBarColour;
 varying vec2 vUV;
 $ROTATE_SOURCE
 $MASK_DISTANCE_GLSL
 void main() {
   vec4 base = texture2D(uBase, vUV);
   vec2 p = vec2(vUV.x, 1.0 - vUV.y);
+  if (uOpacity <= 0.0 || uPanelWidth <= 0.001) {
+    gl_FragColor = base; return;
+  }
+  float center = (uZone.x + uZone.z) * 0.5;
+  p.x = center + (p.x - center) / uPanelWidth;
   if (any(lessThan(p, uZone.xy)) || any(greaterThan(p, uZone.zw)) ||
       dot(p, uPlane0.xy) > uPlane0.z || dot(p, uPlane1.xy) > uPlane1.z) {
     gl_FragColor = base; return;
@@ -643,8 +666,10 @@ void main() {
     uv = mix(uv, min(uv, 1.0), step(vec2(0.49999), imageMax));
   }
   if (alpha <= 0.0 || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
-    gl_FragColor = base; return;
+    gl_FragColor = uFillBars == 1 ? vec4(mix(base.rgb, uBarColour, alpha), 1.0) : base;
+    return;
   }
+  uv = uCrop.xy + uv * uCrop.zw;
   vec3 layer;
   if (uUseGrade == 1) {
     layer = texture2D(uGraded, vec2(uv.x, 1.0 - uv.y)).rgb;

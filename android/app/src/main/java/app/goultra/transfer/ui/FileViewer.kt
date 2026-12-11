@@ -146,6 +146,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.PlaylistRemove
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.SaveAlt
@@ -523,6 +524,7 @@ private fun AudioFilePage(file: CameraFile, active: Boolean, onClose: () -> Unit
     var dragged by remember(uri) { mutableStateOf<Long?>(null) }
     var duration by remember(uri) { mutableLongStateOf(0L) }
     var position by remember(uri) { mutableLongStateOf(0L) }
+    KeepScreenAwake(player)
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
@@ -715,18 +717,21 @@ private fun SaveDialog(vm: CameraController, file: CameraFile, pieces: List<High
     val colourSet = iLog != null && !look.isPlain(ilog)
     var marked by remember { mutableStateOf(pieces.isNotEmpty()) }
     var colour by remember(colourSet) { mutableStateOf(colourSet) }
+    val crop = vm.fileCrops[file.name]
+    var applyCrop by remember(crop) { mutableStateOf(crop != null) }
+    val changed = colour || applyCrop
     var direct by remember { mutableStateOf(false) }
     var sound by remember { mutableStateOf(true) }
     var taken by remember { mutableStateOf<String?>(null) }
     val onCamera = !file.isOnPhone
     val piecesMs = pieces.sumOf { (it.endMs ?: it.startMs) - it.startMs }
-    val name = vm.saveName(file, marked, colour, !sound)
+    val name = vm.saveName(file, marked, changed, !sound)
     // Nothing to do: the whole video as shot, with its sound, is already on the phone.
-    val nothing = !marked && !colour && sound && !onCamera
+    val nothing = !marked && !changed && sound && !onCamera
     // The whole video as shot, with sound: a plain download under the camera's name.
-    val download = !marked && !colour && sound
+    val download = !marked && !changed && sound
     fun start(as_: String) {
-        vm.save(file, if (marked) pieces else null, if (colour) look else null, ilog, as_, direct, sound)
+        vm.save(file, if (marked) pieces else null, if (colour) look else null, ilog, as_, direct, sound, crop.takeIf { applyCrop })
         onStarted()
     }
     val takenName = taken
@@ -737,7 +742,7 @@ private fun SaveDialog(vm: CameraController, file: CameraFile, pieces: List<High
             text = { Text(tr("В галерее уже есть %s. Заменить его или сохранить новый отдельно?", "%s is already in the gallery. Replace it, or save the new one separately?").format(takenName)) },
             confirmButton = { TextButton({ start(takenName) }) { Text(tr("Заменить", "Replace")) } },
             dismissButton = {
-                TextButton({ scope.launch { start(vm.freeSaveName(file, marked, colour, !sound)) } }) { Text(tr("Сохранить отдельно", "Save separately")) }
+                TextButton({ scope.launch { start(vm.freeSaveName(file, marked, changed, !sound)) } }) { Text(tr("Сохранить отдельно", "Save separately")) }
             },
         )
         return
@@ -774,6 +779,10 @@ private fun SaveDialog(vm: CameraController, file: CameraFile, pieces: List<High
                     note = if (colourSet) null else tr("цвет не менялся", "the colour wasn't changed"),
                 )
                 HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                if (crop != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(tr("Применить кроп", "Apply crop"), Modifier.weight(1f))
+                    Switch(applyCrop, { applyCrop = it })
+                }
                 // Without sound: less work (no sound to cut, join or encode).
                 Row(Modifier.fillMaxWidth().clickable { sound = !sound }.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -786,7 +795,7 @@ private fun SaveDialog(vm: CameraController, file: CameraFile, pieces: List<High
                     }
                     Switch(sound, { sound = it })
                 }
-                if (onCamera && colour) {
+                if (onCamera && changed) {
                     HorizontalDivider(Modifier.padding(vertical = 6.dp))
                     Choice(
                         !direct, onClick = { direct = false },
@@ -804,12 +813,13 @@ private fun SaveDialog(vm: CameraController, file: CameraFile, pieces: List<High
                     when {
                         nothing -> tr("Видео уже на телефоне.", "The video is already on the phone.")
                         download -> tr("Скачивание оригинала.", "Downloads the original.")
-                        !colour && !marked -> "$name · " + tr("копия без звука, без перекодирования, быстро.", "a copy without sound, no re-encoding, fast.")
-                        !colour -> "$name · " + tr(
+                        !changed && !marked -> "$name · " + tr("копия без звука, без перекодирования, быстро.", "a copy without sound, no re-encoding, fast.")
+                        !changed -> "$name · " + tr(
                             "без перекодирования, быстро, исходное качество; начало куска — с ключевого кадра перед ним.",
                             "no re-encoding, fast, original quality; a piece starts at the key frame before it.",
                         )
-                        else -> "$name · " + tr("перекодирование в исходном размере: дольше. ", "re-encoded at full size: slower. ") + when {
+                        else -> "$name · " + (if (applyCrop) tr("перекодирование с кропом. ", "re-encoded with crop. ")
+                            else tr("перекодирование в исходном размере: дольше. ", "re-encoded at full size: slower. ")) + when {
                             !sound -> tr("Без звука.", "No sound.")
                             marked -> tr("Куски точно по отметкам, звук на стыках сводится кроссфейдом 0,2 с.", "Pieces exactly as marked, the sound crossfaded 0.2 s at the joins.")
                             else -> tr("Звук копируется как есть.", "The sound is copied as is.")
@@ -872,6 +882,7 @@ private fun VideoPreview(
     val lut = lutState.second
     var saved by remember(file.name) { mutableStateOf(vm.look(file)) }
     val look = saved ?: ColorLook()
+    var cropAt by remember(file.uri) { mutableStateOf<Long?>(null) }
     var colorPanel by remember(file.uri) { mutableStateOf(false) }
     var film by remember(file.uri) { mutableStateOf(initialEditAt != null) }
     var editing by remember(file.uri) { mutableStateOf(initialEditAt != null) }
@@ -889,7 +900,7 @@ private fun VideoPreview(
     // The effects didn't show a picture on this phone (or failed): the video is shown as shot.
     var effectsFailed by remember(file.uri) { mutableStateOf(false) }
     val effects = !effectsFailed
-    val matrix = remember(file.uri) { LiveColorMatrix(look.exposure, look.saturation) }
+    val matrix = remember(file.uri) { LiveLight(look) }
     val sharpen = remember(file.uri) { Sharpen(look.sharpness, look.sharpRadius) }
     val filmLook = remember(file.uri) { FilmLook(look) }
     // Insta360's LUT for an I-Log file, its strength live (0 = off); the clipping stripes, shown or not.
@@ -973,6 +984,7 @@ private fun VideoPreview(
     }
     // False once the player is released (the page swiped away, the viewer closed): late callers leave it alone.
     val alive = remember(player) { booleanArrayOf(true) }
+    KeepScreenAwake(player)
     DisposableEffect(player) { onDispose { alive[0] = false; player.release(); vm.closeTimeline(); onOverlay(false) } }
     // Paused, the player draws no new frame — not even after a seek to the same spot (tried; many seeks of a 4K video
     // hung the viewer). When its view is made anew (the panel opened / closed) or its effects are rebuilt, it plays
@@ -1027,7 +1039,7 @@ private fun VideoPreview(
     LaunchedEffect(light) { sharpen.light = light; filmLook.light = light }
     val shownLook = remember(player) { arrayOf(look) }
     LaunchedEffect(look) {
-        matrix.set(look.exposure, look.saturation)
+        matrix.set(look)
         sharpen.amount = look.sharpness
         sharpen.radius = look.sharpRadius
         filmLook.set(look)
@@ -1308,11 +1320,16 @@ private fun VideoPreview(
             }
             // Setting the colour: copy / paste the whole colour (to colour several videos alike), before / after (the
             // processing off while lit) and «Готово», over the video's top. A save in progress shows its percent.
+            cropAt?.let { at ->
+                SourceCropEditor(vm, file, at, vm.fileCrops[file.name],
+                    onSave = { vm.saveFileCrop(file, it); cropAt = null }, onClose = { cropAt = null })
+            }
             if (colouring) ColourActions(
                 vm, look, bypass,
                 onPaste = { saved = it; vm.saveLook(file, it) },
                 onBypass = { bypass = !bypass },
                 onDone = { colorPanel = false },
+                onCrop = { player.pause(); cropAt = player.currentPosition },
                 modifier = Modifier.align(Alignment.TopEnd).padding(top = 8.dp, end = 8.dp),
             )
             if (onProjectTrimDone == null && !colouring && !full) FlowRow(
@@ -1367,7 +1384,7 @@ private fun VideoPreview(
                 Modifier.weight(1f),
                 ilog, look, saved != null, effectsFailed, vm.clipping,
                 onLook = { saved = it; vm.saveLook(file, it) },
-                onLive = { ev, sat -> matrix.set(ev, sat) },
+                onLive = matrix::set,
                 onSharpLive = { amount, radius -> sharpen.amount = amount; sharpen.radius = radius },
                 onLutLive = { liveLut?.strength = it },
                 onFilmLive = filmLook::set,
@@ -1457,7 +1474,7 @@ private fun VideoPreview(
 @OptIn(UnstableApi::class)
 private fun colorEffects(
     lut: LiveLut?,
-    matrix: LiveColorMatrix,
+    matrix: LiveLight,
     sharpen: Sharpen,
     film: FilmLook,
     stripes: ClippingStripes,
@@ -1520,7 +1537,7 @@ private fun ColorPanel(
     failed: Boolean,
     clipping: Boolean,
     onLook: (ColorLook) -> Unit,
-    onLive: (exposure: Float, saturation: Float) -> Unit,
+    onLive: (ColorLook) -> Unit,
     onSharpLive: (amount: Float, radius: Float) -> Unit,
     onLutLive: (Float) -> Unit,
     onFilmLive: (ColorLook) -> Unit,
@@ -1593,6 +1610,7 @@ private fun ColourActions(
     onBypass: () -> Unit,
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
+    onCrop: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1606,6 +1624,9 @@ private fun ColourActions(
             )
         }
         val round = Modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
+        if (onCrop != null) IconButton(onCrop, round) {
+            Icon(Icons.Filled.Crop, tr("Кроп", "Crop"))
+        }
         IconButton({
             vm.copyLook(look)
             android.widget.Toast.makeText(context, tr("Цвет скопирован — вставьте его в другом файле", "Colour copied — paste it in another file"), android.widget.Toast.LENGTH_SHORT).show()
@@ -1684,7 +1705,7 @@ private fun PhotoColourEditor(vm: CameraController, file: CameraFile, onLock: (B
             Modifier.weight(1f),
             false, look, saved != null, false, vm.clipping,
             onLook = { saved = it; vm.saveLook(file, it) },
-            onLive = { ev, sat -> steps?.matrix?.set(ev, sat) },
+            onLive = { steps?.matrix?.set(it) },
             onSharpLive = { amount, radius -> steps?.sharpLive(amount, radius) },
             onLutLive = {},
             onFilmLive = { steps?.film?.set(it) },
@@ -1700,7 +1721,7 @@ private fun LightSliders(
     iLog: Boolean,
     look: ColorLook,
     onLook: (ColorLook) -> Unit,
-    onLive: (exposure: Float, saturation: Float) -> Unit,
+    onLive: (ColorLook) -> Unit,
     onSharpLive: (amount: Float, radius: Float) -> Unit,
     onLutLive: (Float) -> Unit,
 ) {
@@ -1719,11 +1740,16 @@ private fun LightSliders(
     }
     LookSlider(
         tr("Экспозиция", "Exposure"), look.exposure, -2f..2f, { "%+.1f EV".format(it) },
-        live = { onLive(it, look.saturation) },
+        live = { onLive(look.copy(exposure = it)) },
     ) { onLook(look.copy(exposure = it)) }
+    val tonePercent: (Float) -> String = { "%+d %%".format(Math.round(it * 100)) }
+    LookSlider(tr("Света", "Highlights"), look.highlights, -1f..1f, tonePercent,
+        live = { onLive(look.copy(highlights = it)) }) { onLook(look.copy(highlights = it)) }
+    LookSlider(tr("Тени", "Shadows"), look.shadows, -1f..1f, tonePercent,
+        live = { onLive(look.copy(shadows = it)) }) { onLook(look.copy(shadows = it)) }
     LookSlider(
         tr("Насыщенность", "Saturation"), look.saturation, 0f..2f, { "${Math.round(it * 100)} %" },
-        live = { onLive(look.exposure, it) },
+        live = { onLive(look.copy(saturation = it)) },
     ) { onLook(look.copy(saturation = it)) }
     // Unsharp mask on brightness: how much, and how wide the contours it lifts (small = fine texture, large =
     // shapes; too large shows halos).
@@ -2393,6 +2419,7 @@ private fun LivePhotoPlayback(
             prepare()
         }
     }
+    KeepScreenAwake(player)
     DisposableEffect(player) { onDispose { player.release() } }
     AndroidView(
         factory = { ctx -> PlayerView(ctx).apply { this.player = player; useController = false } },
@@ -2441,6 +2468,7 @@ private fun FramePicker(vm: CameraController, photo: CameraFile, clip: CameraFil
             prepare()
         }
     }
+    KeepScreenAwake(player)
     DisposableEffect(player) { onDispose { player.release() } }
     LaunchedEffect(player, active) { if (!active) player.pause() }
     var durationMs by remember { mutableLongStateOf(0L) }

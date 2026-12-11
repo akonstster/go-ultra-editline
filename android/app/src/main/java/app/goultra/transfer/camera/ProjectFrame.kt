@@ -14,13 +14,14 @@ enum class RenderQuality(val bitsPerPixel: Float?) {
 }
 
 data class ClipFraming(val fit: FrameFit? = null, val x: Float = 0f, val y: Float = 0f,
-                       val zoom: Float = 1f, val manual: Boolean = false) {
+                       val zoom: Float = 1f, val manual: Boolean = false, val crop: SourceCrop? = null) {
     internal fun toJson(): JSONObject = JSONObject().apply {
         fit?.let { put("fit", it.name) }
         put("x", x.toDouble())
         put("y", y.toDouble())
         if (manual) put("manual", true)
         if (zoom != 1f) put("zoom", zoom.toDouble())
+        crop?.let { put("crop", it.toJson()) }
     }
 
     internal companion object {
@@ -30,6 +31,7 @@ data class ClipFraming(val fit: FrameFit? = null, val x: Float = 0f, val y: Floa
             json?.optDouble("y", 0.0)?.takeIf { it.isFinite() }?.toFloat()?.coerceIn(-1f, 1f) ?: 0f,
             json?.optDouble("zoom", 1.0)?.takeIf { it.isFinite() }?.toFloat()?.coerceIn(0.25f, 8f) ?: 1f,
             json?.optBoolean("manual") ?: false,
+            SourceCrop.decode(json?.optJSONObject("crop")),
         )
     }
 }

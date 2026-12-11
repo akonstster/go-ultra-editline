@@ -22,6 +22,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import app.goultra.transfer.ui.GalleryScreen
+import app.goultra.transfer.ui.MediaScreenAwake
 import app.goultra.transfer.ui.OnboardingScreen
 import app.goultra.transfer.ui.OscController
 import app.goultra.transfer.ui.OscScreen
@@ -86,7 +87,7 @@ class MainActivity : ComponentActivity() {
             var showSplash by rememberSaveable { mutableStateOf(splashFirst) }
             var oscOpen by rememberSaveable { mutableStateOf(false) }
             val osc = remember { OscController(applicationContext) }
-            AppTheme { Box(Modifier.fillMaxSize()) {
+            MediaScreenAwake(window, controller.savingMedia) { AppTheme { Box(Modifier.fillMaxSize()) {
                 var hasPermissions by remember { mutableStateOf(hasPermissions()) }
                 var afterGrant by remember { mutableStateOf<(() -> Unit)?>(null) }
                 val permissions = rememberLauncherForActivityResult(
@@ -168,7 +169,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 if (showSplash) Splash { showSplash = false }
-            } }
+            } } }
         }
     }
 

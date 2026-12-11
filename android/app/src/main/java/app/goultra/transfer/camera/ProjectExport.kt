@@ -15,6 +15,28 @@ object ProjectExport {
         return clips + ProjectClip(Multicam.GAP_FILE, 0L, tailMs, role = ProjectClip.Role.STILL)
     }
 
+    internal fun inRange(clips: List<ProjectClip>, range: LongRange?): List<ProjectClip> {
+        if (range == null) return clips
+        var position = 0L
+        return clips.mapNotNull { clip ->
+            val start = position
+            position += clip.durationMs
+            val from = maxOf(start, range.first) - start
+            val until = minOf(position, range.last + 1) - start
+            if (until <= from) return@mapNotNull null
+            val input = if (clip.role == ProjectClip.Role.STILL) 0L else clip.fromMs + from
+            clip.copy(fromMs = input, toMs = input + until - from,
+                videoLayers = clip.videoLayers?.shifted(from), overlayStack = clip.overlayStack.map { it.shifted(from) })
+        }
+    }
+
+    internal fun textInRange(text: List<PositionedText>, range: LongRange?): List<PositionedText> =
+        if (range == null) text else text.mapNotNull {
+            val from = maxOf(it.fromMs, range.first)
+            val until = minOf(it.untilMs, range.last + 1)
+            if (until <= from) null else it.copy(fromMs = from - range.first, untilMs = until - range.first)
+        }
+
     /** One file's pieces in a row: read with one extractor, cut and joined without re-reading the file. [first]: its first card (from 0). */
     data class Run(val file: String, val pieces: List<Highlight>, val first: Int = 0)
 
@@ -41,7 +63,7 @@ object ProjectExport {
      * the sound is made anew then ([ProjectSound]).
      */
     fun canCopy(clips: List<ProjectClip>): Boolean =
-        clips.isNotEmpty() && clips.none { it.role == ProjectClip.Role.STILL || it.hasCompositing }
+        clips.isNotEmpty() && clips.none { it.role == ProjectClip.Role.STILL || it.hasCompositing || ProjectBranding.isSpecial(it) }
 
     /** A file name made of the project's name: only what every gallery takes, and never empty. */
     fun fileStem(name: String): String =

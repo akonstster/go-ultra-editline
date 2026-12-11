@@ -170,7 +170,7 @@ object BeatGrid {
      * was an average of four seconds, so a passage that sped up was left behind for good — the grid stood later and
      * later, and the click with it.
      */
-    fun detectDrifting(samples: FloatArray, sampleRate: Int): Grid? {
+    fun detectDrifting(samples: FloatArray, sampleRate: Int, deep: Boolean = false): Grid? {
         val onset = smoothed(onsets(samples, sampleRate))
         if (onset.isEmpty()) return null
         val low = lowOnsets(samples, sampleRate)
@@ -185,6 +185,9 @@ object BeatGrid {
         // whole piece, then draw every beat from them. A pause has no starts, so it neither changes the period nor votes
         // for another phase. This is tried first; the drifting path below is only for a piece that proves it moves.
         val steady = steadyGrid(fused, low, opening, fps, sampleRate, lengthMs)
+        if (deep && steady != null) {
+            deepSections(onset, low, fused, steady, fps, sampleRate, lengthMs)?.let { return it }
+        }
         if (steady != null && hasSteadySupport(fused, low, steady, fps)) {
             return phaseFromKickPairs(steady, low, sampleRate, lengthMs)
         }
@@ -221,6 +224,122 @@ object BeatGrid {
         val complete = phased + later
         val confidence = gridConfidence(opening.confidence, whole, phased)
         return Grid(MusicGrid.bpm(complete), complete.first(), complete, confidence)
+    }
+
+    private fun deepSections(
+        wide: FloatArray, low: FloatArray, fused: FloatArray, base: Grid,
+        fps: Double, sampleRate: Int, lengthMs: Long,
+    ): Grid? {
+        val width = (12 * fps).roundToInt()
+        val hop = (3 * fps).roundToInt()
+        if (hop <= 0 || fused.size < width || base.bpm <= 0) return null
+        val basePeriod = 60.0 * fps / base.bpm
+        val windows = (0..fused.size - width step hop).map { start ->
+            val stop = start + width
+            val broad = wide.copyOfRange(start, stop)
+            val bass = if (stop <= low.size) low.copyOfRange(start, stop) else FloatArray(0)
+            val combined = fused.copyOfRange(start, stop)
+            val span = (width * 1000 / fps).roundToLong()
+            val offset = (start * 1000 / fps).roundToLong()
+            val useBass = bass.any { it > 0.0001f }
+            val seeds = listOfNotNull(Tempo(basePeriod, 0, base.confidence), tempoOf(combined, fps),
+                tempoOf(broad, fps), if (useBass) tempoOf(bass, fps) else null)
+                .distinctBy { (it.period * 5).roundToInt() }
+            val fits = seeds.mapNotNull { tempo ->
+                val grid = steadyGrid(combined, bass, tempo, fps, sampleRate, span) ?: return@mapNotNull null
+                val broadSupport = steadyAgreement(broad, grid, fps).whole
+                val bassSupport = if (useBass) steadyAgreement(bass, grid, fps).whole else broadSupport
+                val support = 0.60 * broadSupport + 0.40 * bassSupport
+                PulseSection(offset, offset + span, offset + grid.offsetMs, 60_000.0 / grid.bpm,
+                    support * if (minOf(broadSupport, bassSupport) >= 0.16) 1.0 else 0.5)
+            }
+            val baseline = fits.filter { abs(it.periodMs * base.bpm / 60_000.0 - 1.0) <= 0.035 }
+                .maxOfOrNull { it.support } ?: 0.0
+            fits.filter { fit ->
+                val ratio = fit.periodMs * base.bpm / 60_000.0
+                listOf(0.5, 1.0, 2.0).none { abs(ratio / it - 1.0) < 0.07 } &&
+                    fit.support >= 0.29 && fit.support >= baseline + 0.10
+            }.maxByOrNull { it.support }
+        }
+        val anchors = mutableListOf<TempoAnchor>()
+        var index = 0
+        while (index < windows.size) {
+            val first = windows[index++] ?: continue
+            val run = mutableListOf(first)
+            while (index < windows.size) {
+                val next = windows[index] ?: break
+                if (abs(next.periodMs / first.periodMs - 1.0) > 0.035) break
+                run += next
+                index++
+            }
+            if (run.size < 3) continue
+            val best = run.maxBy { it.support }
+            val start = run.first().startMs + 4_500L
+            val end = minOf(run.last().endMs - 4_500L, lengthMs)
+            val phase = refineSectionPhase(wide, low, fps, start, end, best.firstBeatMs, best.periodMs)
+            val beat = (phase + kotlin.math.ceil((start - phase) / best.periodMs) * best.periodMs).roundToLong()
+            if (end - beat < 8 * best.periodMs) continue
+            anchors += TempoAnchor(beat, 60_000.0 / best.periodMs)
+            base.beats.firstOrNull { it >= end }?.let { anchors += TempoAnchor(it, base.bpm) }
+        }
+        if (anchors.isEmpty()) return null
+        val joins = anchors.distinctBy { it.atMs }.sortedBy { it.atMs }
+        val minimumGap = joins.mapNotNull { it.bpm }.plus(base.bpm).maxOrNull()?.let { 18_000.0 / it } ?: 0.0
+        val joined = anchoredBeats(base.beats, lengthMs, joins)
+        val beats = joined.filterIndexed { i, beat ->
+            val next = joined.getOrNull(i + 1)
+            next == null || next - beat >= minimumGap || joins.none { it.atMs == next }
+        }
+        return beats.firstOrNull()?.let { Grid(MusicGrid.bpm(beats), it, beats, base.confidence) }
+    }
+
+    /** Vote for a fixed-period phase across several blocks, with independent low and broadband evidence. */
+    internal fun refineSectionPhase(wide: FloatArray, low: FloatArray, fps: Double, start: Long, end: Long,
+                                    seedMs: Long, periodMs: Double): Double {
+        val bins = 48
+        val period = periodMs * fps / 1000.0
+        if (period < 4 || end - start < 8 * periodMs) return seedMs.toDouble()
+        val blockMs = 8 * periodMs
+        val startFrame = (start * fps / 1000.0).roundToInt().coerceAtLeast(1)
+        val endFrame = (end * fps / 1000.0).roundToInt()
+        fun votes(onsets: FloatArray, from: Int, until: Int): DoubleArray {
+            val result = DoubleArray(bins)
+            val limit = minOf(until, onsets.lastIndex)
+            for (i in from until limit) {
+                val strength = onsets[i]
+                if (strength <= 0f || strength < onsets[i - 1] || strength <= onsets[i + 1]) continue
+                val phase = (i / period - kotlin.math.floor(i / period)) * bins
+                val center = phase.roundToInt()
+                for (offset in -3..3) {
+                    val bin = (center + offset + bins) % bins
+                    val distance = abs(center + offset - phase)
+                    result[bin] += strength * (1 - distance / 4).coerceAtLeast(0.0)
+                }
+            }
+            val peak = result.maxOrNull() ?: 0.0
+            return if (peak == 0.0) result else DoubleArray(bins) { result[it] / peak }
+        }
+        val blocks = mutableListOf<DoubleArray>()
+        val framesPerBlock = (blockMs * fps / 1000.0).roundToInt().coerceAtLeast(1)
+        for (from in startFrame until endFrame step framesPerBlock) {
+            val until = minOf(from + framesPerBlock, endFrame)
+            if (until - from < framesPerBlock / 2) continue
+            val bass = votes(low, from, until)
+            val broad = votes(wide, from, until)
+            if (bass.none { it > 0.0 } || broad.none { it > 0.0 }) continue
+            blocks += DoubleArray(bins) { 0.55 * bass[it] + 0.30 * broad[it] + 0.15 * minOf(bass[it], broad[it]) }
+        }
+        if (blocks.size < 2) return seedMs.toDouble()
+        val scores = DoubleArray(bins) { bin ->
+            val support = blocks.map { it[bin] }.sorted()
+            support.average() * 0.55 + support[support.size / 2] * 0.45
+        }
+        val seed = ((seedMs / periodMs - kotlin.math.floor(seedMs / periodMs)) * bins).roundToInt() % bins
+        val best = scores.indices.maxBy { scores[it] }
+        val aboveSeed = scores[best] - scores[seed]
+        val shift = (best - seed + bins + bins / 2) % bins - bins / 2
+        if (aboveSeed < 0.12 || blocks.count { it[best] >= 0.56 } * 3 < blocks.size * 2) return seedMs.toDouble()
+        return (kotlin.math.floor(seedMs / periodMs) * periodMs) + (seed + shift) * periodMs / bins
     }
 
     /** A pulse read from the whole piece: its period and the first start of its grid, both finer than a frame. */
@@ -1172,7 +1291,7 @@ object BeatGrid {
         val period = medianGap(beats)
         if (period <= 0.0) return beats
         val framePeriod = period * sampleRate / (HOP * 1000.0)
-        val span = (framePeriod * LOW_PHASE_SHARE).roundToInt().coerceIn(1, low.size / 2)
+        val span = (framePeriod * LOW_PHASE_SHARE).roundToInt().coerceIn(1, (low.size / 2).coerceAtLeast(1))
         val centres = IntArray(beats.size) { frameOf(beats[it], sampleRate).coerceIn(0, low.lastIndex) }
         // Real peaks of the low drum, not the broad energy between them: a sum of the envelope picked a phase halfway
         // between two hits. Each beat votes for its nearest peak with that peak's strength, and the winning offset moves
@@ -1186,19 +1305,12 @@ object BeatGrid {
         }
         if (peaks.size < 4) return beats
         val weight = DoubleArray(span * 2 + 1)
+        var peakIndex = 0
         for (centre in centres) {
-            var nearest = -1
-            var distance = Int.MAX_VALUE
-            for (p in peaks) {
-                val d = abs(p - centre)
-                if (d < distance) {
-                    distance = d
-                    nearest = p
-                }
-            }
-            if (nearest < 0 || distance > span) continue
-            val at = (nearest - centre + span).coerceIn(0, weight.lastIndex)
-            weight[at] += low[nearest].toDouble()
+            while (peakIndex < peaks.lastIndex &&
+                abs(peaks[peakIndex + 1] - centre) < abs(peaks[peakIndex] - centre)) peakIndex++
+            val nearest = peaks[peakIndex]
+            if (abs(nearest - centre) <= span) weight[nearest - centre + span] += low[nearest].toDouble()
         }
         var bestShift = 0
         var bestScore = 0.0

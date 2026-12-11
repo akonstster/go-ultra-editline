@@ -10,13 +10,14 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BaseGlShaderProgram
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
-import androidx.media3.effect.RgbMatrix
 import app.goultra.transfer.camera.ColorMath
 import app.goultra.transfer.camera.ClipFraming
 import app.goultra.transfer.camera.CubeLut
 import app.goultra.transfer.camera.FrameFit
 import app.goultra.transfer.camera.FramePlacement
 import app.goultra.transfer.camera.VideoZone
+import app.goultra.transfer.camera.VideoLayers
+import app.goultra.transfer.camera.panelMotion
 import app.goultra.transfer.camera.FilmMath
 import app.goultra.transfer.camera.Look
 import app.goultra.transfer.camera.placement
@@ -44,6 +45,9 @@ internal class ProjectCanvasEffect(
     private val zone: VideoZone = VideoZone(0f, 0f, 1f, 1f),
     private val backgroundOnly: Boolean = false,
     private val cover: Boolean = false,
+    private val motion: VideoLayers? = null,
+    private val originalFraming: ClipFraming = framing,
+    private val projectBackdrop: Boolean = false,
 ) : GlEffect {
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
         object : BaseGlShaderProgram(useHdr, 1) {
@@ -52,27 +56,58 @@ internal class ProjectCanvasEffect(
                 setFloatsUniform("uBackground", floatArrayOf(
                     ((colour ushr 16) and 255) / 255f, ((colour ushr 8) and 255) / 255f, (colour and 255) / 255f,
                 ))
-                setFloatsUniform("uZone", floatArrayOf(zone.left, zone.top, zone.right, zone.bottom))
                 setIntUniform("uBackgroundOnly", if (backgroundOnly) 1 else 0)
+                setIntUniform("uProjectBackdrop", if (projectBackdrop) 1 else 0)
+                val crop = framing.crop
+                setFloatsUniform("uCrop", floatArrayOf(crop?.left ?: 0f, crop?.let { 1f - it.bottom } ?: 0f,
+                    crop?.width ?: 1f, crop?.height ?: 1f))
+            }
+
+            private var firstFrameUs = Long.MIN_VALUE
+            private var aspect = 1f
+            private var drawnZone: VideoZone? = null
+
+            private fun applyZone(geometry: VideoZone) {
+                if (geometry == drawnZone) return
+                drawnZone = geometry
+                program.setFloatsUniform("uZone", floatArrayOf(geometry.left, geometry.top, geometry.right, geometry.bottom))
                 for (i in 0..1) {
-                    val plane = zone.planes.getOrNull(i)
-                    setFloatsUniform("uPlane$i", floatArrayOf(plane?.x ?: 0f, plane?.y ?: 0f, plane?.limit ?: 1f))
+                    val plane = geometry.planes.getOrNull(i)
+                    program.setFloatsUniform("uPlane$i", floatArrayOf(plane?.x ?: 0f, plane?.y ?: 0f, plane?.limit ?: 1f))
                 }
+                val zoneAspect = width * (geometry.right - geometry.left).coerceAtLeast(0.0001f) /
+                    (height * (geometry.bottom - geometry.top).coerceAtLeast(0.0001f))
+                val placement = if (stretch) FramePlacement(1f, 1f, 0f, 0f) else framing.placement(
+                    framing.crop?.aspect(aspect) ?: aspect, zoneAspect, defaultFit, cover)
+                program.setFloatsUniform("uFit", floatArrayOf(placement.width, placement.height))
+                program.setFloatsUniform("uOffset", floatArrayOf(placement.x, -placement.y))
             }
 
             override fun configure(inputWidth: Int, inputHeight: Int): Size {
-                val placement = if (stretch) FramePlacement(1f, 1f, 0f, 0f) else framing.placement(
-                    inputWidth.toFloat() / inputHeight,
-                    width * (zone.right - zone.left) / (height * (zone.bottom - zone.top)),
-                    defaultFit, cover)
-                program.setFloatsUniform("uFit", floatArrayOf(placement.width, placement.height))
-                program.setFloatsUniform("uOffset", floatArrayOf(placement.x, -placement.y))
+                aspect = inputWidth.toFloat() / inputHeight
+                drawnZone = null
+                applyZone(zone)
+                val original = originalFraming.crop
+                val sourceAspect = inputWidth.toFloat() / inputHeight
+                val full = originalFraming.placement(original?.aspect(sourceAspect) ?: sourceAspect,
+                    width.toFloat() / height, defaultFit)
+                program.setFloatsUniform("uFullFit", floatArrayOf(full.width, full.height))
+                program.setFloatsUniform("uFullOffset", floatArrayOf(full.x, -full.y))
+                program.setFloatsUniform("uFullCrop", floatArrayOf(original?.left ?: 0f, original?.let { 1f - it.bottom } ?: 0f,
+                    original?.width ?: 1f, original?.height ?: 1f))
                 return Size(width, height)
             }
 
             override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
                 program.use()
                 program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+                if (firstFrameUs == Long.MIN_VALUE) firstFrameUs = presentationTimeUs
+                val panel = motion?.panelMotion((presentationTimeUs - firstFrameUs) / 1000L, 0)
+                val progress = panel?.boundary
+                applyZone(progress?.let { motion?.zones(it)?.firstOrNull() } ?: zone)
+                program.setFloatUniform("uMix", panel?.opacity ?: 1f)
+                program.setFloatUniform("uBaseWidth", panel?.width ?: 1f)
+                program.setIntUniform("uKeepBackdrop", if (panel?.keepBackdrop == true) 1 else 0)
                 program.bindAttributesAndUniforms()
                 GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             }
@@ -90,25 +125,39 @@ uniform vec2 uFit;
 uniform vec2 uOffset;
 uniform vec3 uBackground;
 uniform vec4 uZone;
+uniform vec4 uCrop;
 uniform vec3 uPlane0;
 uniform vec3 uPlane1;
-uniform int uBackgroundOnly;
+uniform int uBackgroundOnly, uProjectBackdrop;
+uniform vec2 uFullFit, uFullOffset;
+uniform vec4 uFullCrop;
+uniform float uMix, uBaseWidth;
+uniform int uKeepBackdrop;
 varying vec2 vTexSamplingCoord;
+vec3 samplePicture(vec2 source, vec4 crop) {
+  if (any(lessThan(source, vec2(0.0))) || any(greaterThan(source, vec2(1.0)))) return uBackground;
+  vec4 pixel = texture2D(uTexSampler, crop.xy + source * crop.zw);
+  return pixel.rgb + uBackground * (1.0 - pixel.a);
+}
 void main() {
   vec2 canvas = vec2(vTexSamplingCoord.x, 1.0 - vTexSamplingCoord.y);
-  vec2 zone = (canvas - uZone.xy) / (uZone.zw - uZone.xy);
+  float center = (uZone.x + uZone.z) * 0.5;
+  canvas.x = center + (canvas.x - center) / max(uBaseWidth, 0.001);
+  vec2 zone = (canvas - uZone.xy) / max(uZone.zw - uZone.xy, vec2(0.00001));
   vec2 source = (vec2(zone.x, 1.0 - zone.y) - 0.5 - uOffset) / uFit + 0.5;
-  if (uBackgroundOnly == 1 || any(lessThan(zone, vec2(0.0))) || any(greaterThan(zone, vec2(1.0))) ||
-      dot(canvas, uPlane0.xy) > uPlane0.z || dot(canvas, uPlane1.xy) > uPlane1.z) {
+  if (uBackgroundOnly == 1) {
     gl_FragColor = vec4(uBackground, 1.0);
     return;
   }
-  if (any(lessThan(source, vec2(0.0))) || any(greaterThan(source, vec2(1.0)))) {
-    gl_FragColor = vec4(uBackground, 1.0);
-  } else {
-    vec4 pixel = texture2D(uTexSampler, source);
-    gl_FragColor = vec4(pixel.rgb + uBackground * (1.0 - pixel.a), 1.0);
+  bool outside = uBaseWidth <= 0.001 || any(lessThan(zone, vec2(0.0))) || any(greaterThan(zone, vec2(1.0))) ||
+      dot(canvas, uPlane0.xy) > uPlane0.z || dot(canvas, uPlane1.xy) > uPlane1.z;
+  vec3 split = outside ? uBackground : samplePicture(source, uCrop);
+  float amount = outside ? (uKeepBackdrop == 1 ? 0.0 : 1.0) : uMix;
+  if (amount < 0.99999) {
+    vec2 full = (vTexSamplingCoord - 0.5 - uFullOffset) / uFullFit + 0.5;
+    split = mix(uProjectBackdrop == 1 ? uBackground : samplePicture(full, uFullCrop), split, amount);
   }
+  gl_FragColor = vec4(split, 1.0);
 }
 """
 
@@ -174,42 +223,77 @@ private class StepProgram(
     }
 }
 
-/**
- * Exposure and saturation as one colour matrix that the player asks for on every frame: the sliders change [matrix]
- * and the picture follows at once, without rebuilding the effects.
- */
+/** Exposure, saturation and tonal ranges share one pass in video, stills and export. */
 @OptIn(UnstableApi::class)
-class LiveColorMatrix(ev: Float, saturation: Float) : RgbMatrix, ColorStep {
-    @Volatile private var matrix = ColorMath.matrix(ev, saturation)
-    /** «До / после»: no change while set. */
-    @Volatile var bypass = false
-        set(v) { field = v; LiveEdits.bump() }
+class LiveLight(look: ColorLook) : GlEffect, ColorStep {
+    private class Settings(look: ColorLook) {
+        val matrix = ColorMath.saturationMatrix(look.saturation)
+        val gain = ColorMath.exposureGain(look.exposure)
+        val tones = floatArrayOf(look.highlights, look.shadows)
+    }
 
-    fun set(ev: Float, saturation: Float) {
-        matrix = ColorMath.matrix(ev, saturation)
+    @Volatile private var settings = Settings(look)
+    @Volatile var bypass = false
+        set(value) { field = value; LiveEdits.bump() }
+
+    fun set(look: ColorLook) {
+        settings = Settings(look)
         LiveEdits.bump()
     }
 
-    override fun getMatrix(presentationTimeUs: Long, useHdr: Boolean): FloatArray = if (bypass) IDENTITY else matrix
+    override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
+        val step = object : ColorStep by this {
+            override fun bind(p: GlProgram, resource: Int, width: Int, height: Int, timeUs: Long) {
+                bindLight(p, useHdr)
+            }
+        }
+        return StepProgram(useHdr, step)
+    }
 
-    // The same matrix as a step of the paused still (the player applies it as an RgbMatrix).
-    override val fragment get() = MATRIX
+    override val fragment get() = LIGHT
 
-    override fun bind(p: GlProgram, resource: Int, width: Int, height: Int, timeUs: Long) {
-        p.setFloatsUniform("uMatrix", getMatrix(timeUs, false))
+    override fun bind(p: GlProgram, resource: Int, width: Int, height: Int, timeUs: Long) = bindLight(p, linear = false)
+
+    private fun bindLight(p: GlProgram, linear: Boolean) {
+        val current = if (bypass) IDENTITY else settings
+        p.setFloatsUniform("uMatrix", current.matrix)
+        p.setFloatsUniform("uTones", current.tones)
+        p.setFloatUniform("uExposure", current.gain)
+        p.setIntUniform("uLinear", if (linear) 1 else 0)
     }
 
     private companion object {
-        val IDENTITY = ColorMath.matrix(0f, 1f)
+        val IDENTITY = Settings(ColorLook())
 
-        const val MATRIX = """#version 100
+        const val LIGHT = """#version 100
 precision mediump float;
 uniform sampler2D uTexSampler;
 uniform mat4 uMatrix;
+uniform vec2 uTones;
+uniform float uExposure;
+uniform int uLinear;
 varying vec2 vTexSamplingCoord;
+vec3 toLinear(vec3 rgb) {
+  vec3 a = abs(rgb);
+  return sign(rgb) * mix(a / 12.92, pow((a + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), a));
+}
+vec3 toEncoded(vec3 rgb) {
+  vec3 a = abs(rgb);
+  return sign(rgb) * mix(12.92 * a, 1.055 * pow(a, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), a));
+}
 void main() {
   vec4 c = texture2D(uTexSampler, vTexSamplingCoord);
-  gl_FragColor = vec4(clamp((uMatrix * vec4(c.rgb, 1.0)).rgb, 0.0, 1.0), c.a);
+  vec3 exposed = c.rgb;
+  if (uExposure != 1.0) {
+    exposed = uLinear == 1 ? c.rgb * uExposure : toEncoded(toLinear(c.rgb) * uExposure);
+  }
+  vec3 rgb = (uMatrix * vec4(exposed, 1.0)).rgb;
+  float luma = dot(clamp(rgb, 0.0, 1.0), vec3(0.2126, 0.7152, 0.0722));
+  float shadowWeight = 1.0 - smoothstep(0.0, 0.55, luma);
+  float shadow = uTones.y * shadowWeight * (uTones.y < 0.0 ? min(luma, 0.22) : 0.22);
+  float highlight = uTones.x * smoothstep(0.40, 1.0, luma) * 0.26;
+  vec3 result = rgb + vec3(shadow + highlight);
+  gl_FragColor = vec4(uLinear == 1 ? max(result, vec3(0.0)) : clamp(result, 0.0, 1.0), c.a);
 }
 """
     }
@@ -400,7 +484,7 @@ void main() {
 fun exportEffects(lut: CubeLut?, look: ColorLook, sourceLines: Int): List<androidx.media3.common.Effect> {
     val out = mutableListOf<androidx.media3.common.Effect>()
     if (lut != null) out += LiveLut(lut, look.strength)
-    if (look.exposure != 0f || look.saturation != 1f) out += LiveColorMatrix(look.exposure, look.saturation)
+    if (look.hasLightAdjustments) out += LiveLight(look)
     if (look.sharpness > 0f) out += Sharpen(look.sharpness, look.sharpRadius * maxOf(1f, sourceLines / 1080f))
     if (look.hasStyle) out += FilmLook(look)
     return out

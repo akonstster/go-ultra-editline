@@ -38,17 +38,20 @@ import app.goultra.transfer.camera.ProjectFrame
 import app.goultra.transfer.camera.ClipFraming
 import app.goultra.transfer.camera.Multicam
 import app.goultra.transfer.camera.ProjectSolid
+import app.goultra.transfer.camera.SplitBackground
 import app.goultra.transfer.camera.VideoZone
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
 import java.util.concurrent.Executor
 
-internal data class LiveBaseGeometry(val framing: ClipFraming, val zone: VideoZone?, val solid: Boolean, val gap: Boolean)
+internal data class LiveBaseGeometry(val framing: ClipFraming, val zone: VideoZone?, val solid: Boolean, val gap: Boolean, val backdropOnly: Boolean)
 
 internal fun liveBaseGeometry(clip: ProjectClip): LiveBaseGeometry {
     val split = clip.videoLayers?.takeIf { it.layout != null }
-    return LiveBaseGeometry(split?.baseFraming ?: clip.framing, split?.zones()?.firstOrNull(),
-        ProjectSolid.colour(clip.file) != null, clip.file == Multicam.GAP_FILE)
+    val zone = split?.takeIf { it.splitFirstZone == null }
+    return LiveBaseGeometry(zone?.baseFraming ?: clip.framing, zone?.zones()?.firstOrNull(),
+        ProjectSolid.colour(clip.file) != null, clip.file == Multicam.GAP_FILE,
+        split?.splitFirstZone != null && split.splitBackground == SplitBackground.PROJECT)
 }
 
 /** Ranges cut only to change a top layer still share one base decoder. */
@@ -56,7 +59,8 @@ internal fun liveBaseClips(clips: List<ProjectClip>): List<ProjectClip> {
     val output = mutableListOf<ProjectClip>()
     for (clip in clips) {
         val last = output.lastOrNull()
-        if (last != null && last.file == clip.file && last.role == clip.role && liveBaseGeometry(last) == liveBaseGeometry(clip)) {
+        if (last != null && last.videoLayers?.hasPanelMotion != true && clip.videoLayers?.hasPanelMotion != true &&
+            last.file == clip.file && last.role == clip.role && liveBaseGeometry(last) == liveBaseGeometry(clip)) {
             if (clip.role == ProjectClip.Role.STILL) {
                 output[output.lastIndex] = last.copy(toMs = last.toMs + clip.durationMs)
                 continue

@@ -53,6 +53,7 @@ internal fun ProjectExportResultDialog(result: ProjectExportResult, inBackground
             prepare()
         }
     }
+    KeepScreenAwake(player)
     DisposableEffect(player) { onDispose { player.release() } }
     LaunchedEffect(player, inBackground) { if (inBackground) player.pause() }
     val details by produceState<List<String>>(emptyList(), result.uri) {

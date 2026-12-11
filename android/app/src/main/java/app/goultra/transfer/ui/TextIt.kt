@@ -312,6 +312,7 @@ internal val TEXT_IT: Map<String, String> = mapOf(
     "Serial number" to "Numero di serie",
     "Set up the camera again" to "Riconfigura la camera",
     "Settings" to "Impostazioni",
+    "Help" to "Guida",
     "Several cameras nearby. Pick yours — its name is on its screen and box:" to "Più camera vicine. Scegli la tua — il nome è sul suo schermo:",
     "Share" to "Condividi",
     "Sharpness" to "Nitidezza",

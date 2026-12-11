@@ -78,8 +78,8 @@ fun ProjectsTab(vm: CameraController) {
         }
     }
     settings?.let { project ->
-        ProjectFrameDialog(project.frame, project.backgroundColour, save = { frame, colour ->
-            vm.setProjectFrame(frame, colour, project.id)
+        ProjectFrameDialog(project.frame, project.backgroundColour, project.exportWatermark, save = { frame, colour, watermark ->
+            vm.setProjectFrame(frame, colour, watermark, project.id)
             settings = null
         }, close = { settings = null })
     }

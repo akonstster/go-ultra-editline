@@ -151,7 +151,8 @@ Open **Projects** to edit local video, photos and audio on Android. Camera conne
 - **Music videos, travel films and sports highlights.** Build a first cut on the phone with automatic montage using beats and musical accents. Each audio clip has its own beat grid. Check the current BPM, listen to the metronome, set a fixed tempo or adjust drop markers on the timeline.
 - **Longer edits.** Trim and split footage, arrange several audio clips with fades and crossfades, and undo or redo changes from History. A multicam group can move with its reference audio inside a larger project.
 
-See the [project website](https://akonstster.github.io/go-ultra-editline/) for examples and the [1.0.0 release notes](../../releases/tag/v1.0.0) for the latest changes.
+See the [project website](https://akonstster.github.io/go-ultra-editline/) for examples and the [1.0.1 release notes](../../releases/tag/v1.0.1) for the latest changes.
+The [user guide in Russian](https://akonstster.github.io/go-ultra-editline/help.html) is also available offline from **⋮ → Help**. To update both copies, edit [the Markdown source](docs/USER-GUIDE.ru.md), install `markdown-it-py==3.0.0`, then run `python docs/render_help.py`.
 
 ## Requirements
 

@@ -12,32 +12,37 @@ enum class VideoLayout(val slots: Int) {
     LARGE_LEFT(3), GRID(4), FOUR_LEFT(4), DIAGONAL_DOWN(2), DIAGONAL_UP(2), LARGE_TOP(3),
     DIAGONAL_BANDS(3), DIAGONAL_GRID(4);
 
-    fun zones(x: Float, y: Float): List<VideoZone> {
+    fun zones(x: Float, y: Float, progress: Float = 1f): List<VideoZone> {
         fun rect(l: Float, t: Float, r: Float, b: Float) = VideoZone(l, t, r, b)
         fun columns(split: List<Float>) = split.zipWithNext { l, r -> rect(l, 0f, r, 1f) }
         fun rows(split: List<Float>) = split.zipWithNext { t, b -> rect(0f, t, 1f, b) }
         val full = rect(0f, 0f, 1f, 1f)
-        val firstX = (x - 1f / 6f).coerceIn(0.1f, 0.6f)
-        val secondX = (x + 1f / 6f).coerceIn(firstX + 0.1f, 0.9f)
-        val firstY = (y - 1f / 6f).coerceIn(0.1f, 0.6f)
-        val secondY = (y + 1f / 6f).coerceIn(firstY + 0.1f, 0.9f)
-        val down = VideoPlane(1f, -1f, x - y)
-        val up = VideoPlane(1f, 1f, x + y)
+        fun boundary(target: Float, edge: Float = 1f) = if (progress == 1f) target else edge + (target - edge) * progress
+        val targetFirstX = (x - 1f / 6f).coerceIn(0.1f, 0.6f)
+        val targetFirstY = (y - 1f / 6f).coerceIn(0.1f, 0.6f)
+        val firstX = boundary(targetFirstX)
+        val secondX = boundary((x + 1f / 6f).coerceIn(targetFirstX + 0.1f, 0.9f))
+        val firstY = boundary(targetFirstY)
+        val secondY = boundary((y + 1f / 6f).coerceIn(targetFirstY + 0.1f, 0.9f))
+        val splitX = boundary(x)
+        val splitY = boundary(y)
+        val down = VideoPlane(1f, -1f, boundary(x - y))
+        val up = VideoPlane(1f, 1f, boundary(x + y, 2f))
         return when (this) {
             FULL -> listOf(full)
-            COLUMNS, WIDE_COLUMN -> columns(listOf(0f, x, 1f))
-            ROWS, WIDE_ROW -> rows(listOf(0f, y, 1f))
+            COLUMNS, WIDE_COLUMN -> columns(listOf(0f, splitX, 1f))
+            ROWS, WIDE_ROW -> rows(listOf(0f, splitY, 1f))
             THREE_COLUMNS -> columns(listOf(0f, firstX, secondX, 1f))
             THREE_ROWS -> rows(listOf(0f, firstY, secondY, 1f))
-            LARGE_LEFT -> listOf(rect(0f, 0f, x, 1f), rect(x, 0f, 1f, y), rect(x, y, 1f, 1f))
-            GRID -> listOf(rect(0f, 0f, x, y), rect(x, 0f, 1f, y), rect(0f, y, x, 1f), rect(x, y, 1f, 1f))
-            FOUR_LEFT -> listOf(rect(0f, 0f, x, 1f), rect(x, 0f, 1f, firstY), rect(x, firstY, 1f, secondY), rect(x, secondY, 1f, 1f))
+            LARGE_LEFT -> listOf(rect(0f, 0f, splitX, 1f), rect(splitX, 0f, 1f, splitY), rect(splitX, splitY, 1f, 1f))
+            GRID -> listOf(rect(0f, 0f, splitX, splitY), rect(splitX, 0f, 1f, splitY), rect(0f, splitY, splitX, 1f), rect(splitX, splitY, 1f, 1f))
+            FOUR_LEFT -> listOf(rect(0f, 0f, splitX, 1f), rect(splitX, 0f, 1f, firstY), rect(splitX, firstY, 1f, secondY), rect(splitX, secondY, 1f, 1f))
             DIAGONAL_DOWN -> listOf(full.copy(planes = listOf(down)), full.copy(planes = listOf(-down)))
             DIAGONAL_UP -> listOf(full.copy(planes = listOf(up)), full.copy(planes = listOf(-up)))
-            LARGE_TOP -> listOf(rect(0f, 0f, 1f, y), rect(0f, y, x, 1f), rect(x, y, 1f, 1f))
+            LARGE_TOP -> listOf(rect(0f, 0f, 1f, splitY), rect(0f, splitY, splitX, 1f), rect(splitX, splitY, 1f, 1f))
             DIAGONAL_BANDS -> {
-                val a = down.copy(limit = down.limit - 0.27f)
-                val b = down.copy(limit = down.limit + 0.27f)
+                val a = down.copy(limit = boundary(x - y - 0.27f))
+                val b = down.copy(limit = boundary(x - y + 0.27f))
                 listOf(full.copy(planes = listOf(a)), full.copy(planes = listOf(-a, b)), full.copy(planes = listOf(-b)))
             }
             DIAGONAL_GRID -> listOf(full.copy(planes = listOf(down, up)), full.copy(planes = listOf(-down, up)),
@@ -132,32 +137,65 @@ data class VideoLayers(
     val baseMuted: Boolean? = null,
     val baseVolume: Double = 1.0,
     val ovalTurned: Boolean = false,
+    val entrance: VideoTransition = VideoTransition(),
+    val exit: VideoTransition = VideoTransition(),
+    internal val motionOffsetMs: Long = 0L,
+    internal val motionDurationMs: Long = 0L,
+    val firstZone: VideoLayer? = null,
+    val splitBackground: SplitBackground = SplitBackground.PROJECT,
+    internal val transitionBackground: Int? = null,
 ) {
+    internal val hasPanelMotion: Boolean get() = entrance.mode != VideoTransitionMode.CUT ||
+        exit.mode != VideoTransitionMode.CUT && exit.mode != VideoTransitionMode.NEXT_SHOT
+    internal val hasMotion: Boolean get() = hasPanelMotion || exit.mode == VideoTransitionMode.NEXT_SHOT
+    internal fun withMotion(duration: Long, offset: Long = 0L): VideoLayers =
+        if (hasMotion) copy(motionDurationMs = duration, motionOffsetMs = offset) else this
+
     val extraSlots: Int get() = (layout?.slots ?: 2) - 1
-    fun zones(): List<VideoZone> = (layout ?: VideoLayout.FULL).zones(x.coerceIn(0.15f, 0.85f), y.coerceIn(0.15f, 0.85f))
-    fun visibleLayers(): List<VideoLayer> = extra.take(extraSlots).filterNotNull()
+    fun zones(progress: Float = 1f): List<VideoZone> = (layout ?: VideoLayout.FULL)
+        .zones(x.coerceIn(0.15f, 0.85f), y.coerceIn(0.15f, 0.85f), progress)
+    internal val splitFirstZone: VideoLayer? get() = firstZone?.takeIf { layout != null && layout != VideoLayout.FULL }
+
+    internal fun zoneLayer(zone: Int): VideoLayer? = if (zone == 0) splitFirstZone else extra.getOrNull(zone - 1)
+    internal fun withZoneLayer(zone: Int, layer: VideoLayer?): VideoLayers = if (zone == 0) copy(firstZone = layer)
+        else copy(extra = List(maxOf(zone, extra.size)) { if (it == zone - 1) layer else extra.getOrNull(it) })
+
+    internal fun mapLayers(transform: (VideoLayer) -> VideoLayer?): VideoLayers =
+        copy(extra = extra.map { it?.let(transform) }, firstZone = firstZone?.let(transform))
+
+    internal fun pictureLayers(): List<Pair<Int, VideoLayer>> =
+        listOfNotNull(splitFirstZone?.let { 0 to it }) + extra.take(extraSlots).mapIndexedNotNull { i, layer ->
+            layer?.let { (if (layout == null) 0 else i + 1) to it }
+        }
+
+    fun visibleLayers(): List<VideoLayer> = pictureLayers().map { it.second }
     internal fun pictureOnly(): VideoLayers = copy(
         baseMuted = null, baseVolume = 1.0,
         extra = extra.map { it?.copy(muted = true, volume = 1.0) },
+        firstZone = firstZone?.copy(muted = true, volume = 1.0),
     )
-    fun shifted(delta: Long): VideoLayers = copy(extra = extra.map { layer ->
-        layer?.let { if (it.camera == null) it.shifted(delta) else it }
-    })
+    fun shifted(delta: Long): VideoLayers = mapLayers { if (it.camera == null) it.shifted(delta) else it }
+        .copy(motionOffsetMs = if (motionDurationMs > 0) motionOffsetMs + delta else 0L)
 
     fun forMulticam(montage: Multicam, origin: Long, offset: Long): VideoLayers {
         val at = origin + offset
         val shifted = shifted(offset)
-        return shifted.copy(extra = shifted.extra.map { layer ->
-            val angle = layer?.camera
+        return shifted.mapLayers { layer ->
+            val angle = layer.camera
             if (angle == null) layer else montage.takes.filter { it.camera == angle && it.available(at) }
                 .maxByOrNull { it.endMs ?: 0L }?.let {
-                    layer.copy(file = it.file, fromMs = it.sourceFromMs + at - requireNotNull(it.startMs), camera = null)
+                    layer.copy(file = it.file, fromMs = it.sourceFromMs + at - requireNotNull(it.startMs),
+                        camera = null, sourceEndMs = it.sourceFromMs + it.lengthMs)
                 }
-        })
+        }
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
         layout?.let { put("layout", it.name) }
+        firstZone?.let { put("firstZone", it.toJson()) }
+        if (layout != null && layout != VideoLayout.FULL || splitBackground != SplitBackground.PROJECT)
+            put("splitBackground", splitBackground.name)
+        transitionBackground?.let { put("transitionBackground", it) }
         put("extra", JSONArray().apply { for (layer in extra) put(layer?.toJson() ?: JSONObject.NULL) })
         put("x", x.toDouble()).put("y", y.toDouble()).put("w", width.toDouble()).put("h", height.toDouble())
         put("mask", mask.name).put("edge", feather.toDouble()).put("opacity", opacity.toDouble()).put("invert", invert)
@@ -165,6 +203,8 @@ data class VideoLayers(
         baseMuted?.let { put("baseMuted", it) }
         if (baseVolume != 1.0) put("baseVolume", baseVolume)
         if (ovalTurned) put("ovalTurned", true)
+        if (entrance != VideoTransition()) put("entrance", entrance.encode())
+        if (exit != VideoTransition()) put("exit", exit.encode())
     }
 
     companion object {
@@ -172,8 +212,10 @@ data class VideoLayers(
             fun value(key: String, default: Double, min: Float = 0f, max: Float = 1f) =
                 o.optDouble(key, default).takeIf(Double::isFinite)?.toFloat()?.coerceIn(min, max) ?: default.toFloat()
             val extra = o.optJSONArray("extra")
+            val layout = VideoLayout.entries.firstOrNull { it.name == o.optString("layout") }
+            val savedBackground = SplitBackground.entries.firstOrNull { it.name == o.optString("splitBackground") }
             return VideoLayers(
-                VideoLayout.entries.firstOrNull { it.name == o.optString("layout") },
+                layout,
                 (0 until minOf(extra?.length() ?: 0, 3)).map { extra?.optJSONObject(it)?.let(VideoLayer::from) },
                 value("x", 0.5), value("y", 0.5), value("w", 0.55, 0.08f, 2f), value("h", 0.55, 0.08f, 2f),
                 VideoMask.entries.firstOrNull { it.name == o.optString("mask") } ?: VideoMask.ROUNDED,
@@ -183,6 +225,11 @@ data class VideoLayers(
                 o.optBoolean("baseMuted").takeIf { o.has("baseMuted") },
                 o.optDouble("baseVolume", 1.0).takeIf(Double::isFinite)?.coerceIn(0.0, 1.0) ?: 1.0,
                 o.optBoolean("ovalTurned"),
+                VideoTransition.decode(o.optJSONObject("entrance")),
+                VideoTransition.decode(o.optJSONObject("exit")),
+                firstZone = o.optJSONObject("firstZone")?.let(VideoLayer::from),
+                splitBackground = savedBackground ?: if (layout != null && layout != VideoLayout.FULL)
+                    SplitBackground.ORIGINAL else SplitBackground.PROJECT,
             )
         }
     }
@@ -192,13 +239,14 @@ data class VideoLayers(
 internal fun splitAtLayerEdges(clip: ProjectClip): List<ProjectClip> {
     val layers = clip.videoLayers ?: return listOf(clip)
     if (layers.layout == null || layers.layout == VideoLayout.FULL) return listOf(clip)
-    val ranges = layers.extra.take(layers.extraSlots).map { it?.rangeWithin(clip.durationMs) }
-    val edges = (listOf(0L, clip.durationMs) + ranges.filterNotNull().filterNot(LongRange::isEmpty)
+    val ranges = layers.visibleLayers().map { it.rangeWithin(clip.durationMs) }
+    val edges = (listOf(0L, clip.durationMs) + ranges.filterNot(LongRange::isEmpty)
         .flatMap { listOf(it.first, it.last + 1) }).distinct().sorted()
     return edges.zipWithNext().map { (start, end) ->
         val from = if (clip.role == ProjectClip.Role.STILL) 0L else clip.fromMs + start
-        clip.copy(fromMs = from, toMs = from + end - start, videoLayers = layers.copy(extra = layers.extra
-            .mapIndexed { i, layer -> layer?.takeIf { ranges.getOrNull(i)?.contains(start) == true }?.shifted(start) }))
+        clip.copy(fromMs = from, toMs = from + end - start, videoLayers = layers.mapLayers { layer ->
+            layer.takeIf { start in it.rangeWithin(clip.durationMs) }
+        }.shifted(start))
     }
 }
 
@@ -225,8 +273,9 @@ internal fun layoutAudioSpans(clips: List<ProjectClip>): List<LayoutAudioSpan> {
             if (clip.role != ProjectClip.Role.STILL && clip.muteSource && layout.baseMuted != null) {
                 add(0, clip.file, clip.fromMs, if (layout.baseMuted) 0.0 else layout.baseVolume)
             }
-            layout.extra.take(layout.extraSlots).forEachIndexed { index, layer ->
-                if (layer != null) add(index + 1, layer.file, layer.fromMs, if (layer.muted) 0.0 else layer.volume)
+            layout.pictureLayers().forEach { (zone, layer) ->
+                // Slot zero remains the original shot, even when zone one shows another source.
+                add(if (zone == 0) -1 else zone, layer.file, layer.fromMs, if (layer.muted) 0.0 else layer.volume)
             }
         }
         time += clip.durationMs
@@ -292,6 +341,35 @@ data class VideoLayoutSection(val fromMs: Long, val untilMs: Long, val layers: V
     }
 }
 
+internal data class ShotLayoutEdit(val range: LongRange, val layers: VideoLayers?)
+
+internal fun ProjectClip.activeLayoutSections(): List<VideoLayoutSection> =
+    if (videoLayers?.layout != null && videoLayers.layout != VideoLayout.FULL) videoLayoutSections
+    else videoLayoutSections.filterNot { it.layers.layout == VideoLayout.FULL }
+
+internal fun ProjectClip.withVideoLayers(layers: VideoLayers?, section: LongRange?): ProjectClip {
+    val updated = if (section == null) copy(videoLayers = layers?.takeUnless { it.layout == VideoLayout.FULL })
+    else {
+        val style = if (layers?.layout == VideoLayout.FULL) VideoLayers(layout = VideoLayout.FULL) else layers
+        copy(videoLayoutSections = activeLayoutSections().replaceSection(section.first, section.last + 1, style))
+    }
+    return updated.copy(videoLayoutSections = updated.activeLayoutSections())
+}
+
+internal fun ProjectClip.layoutForShot(shot: Multicam.Shot, at: Long, masterFrom: Long): ShotLayoutEdit {
+    val sections = activeLayoutSections()
+    val section = sections.lastOrNull { at in it.fromMs until it.untilMs }
+    val start = if (section != null) maxOf(shot.start, section.fromMs) else {
+        maxOf(shot.start, sections.filter { it.untilMs <= at }.maxOfOrNull { it.untilMs } ?: shot.start)
+    }
+    val end = if (section != null) minOf(shot.end, section.untilMs) else {
+        minOf(shot.end, sections.filter { it.fromMs > at }.minOfOrNull { it.fromMs } ?: shot.end)
+    }
+    val layers = section?.layers ?: videoLayers?.takeIf { it.layout != null }
+    val layoutOrigin = section?.fromMs ?: masterFrom
+    return ShotLayoutEdit(start until end, layers?.shifted(start - layoutOrigin))
+}
+
 internal fun List<VideoLayoutSection>.replaceSection(from: Long, until: Long, layers: VideoLayers?): List<VideoLayoutSection> =
     (flatMap { item ->
         if (item.untilMs <= from || item.fromMs >= until) listOf(item)
@@ -325,7 +403,7 @@ internal fun composeVideoOverlays(base: List<ProjectClip>, overlays: List<Projec
                 add(clip.copy(fromMs = inputFrom, toMs = inputFrom + until - from,
                     videoLayers = clip.videoLayers?.shifted(delta),
                     overlayStack = visible.filter { it.startMs <= from && it.endMs > from }
-                        .map { it.layers.shifted(from - it.startMs) }))
+                        .map { it.layers.shifted(from - it.startMs).withMotion(it.durationMs, from - it.startMs) }))
             }
         }
     }

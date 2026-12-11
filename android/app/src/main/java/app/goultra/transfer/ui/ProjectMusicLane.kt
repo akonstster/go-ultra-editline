@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Diamond
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Remove
@@ -49,6 +50,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.platform.LocalContext
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,6 +67,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import app.goultra.transfer.camera.MusicGrid
+import app.goultra.transfer.camera.TempoAnchor
+import app.goultra.transfer.camera.withTempoAnchors
 import app.goultra.transfer.camera.Project
 import app.goultra.transfer.camera.ProjectAudioClip
 import app.goultra.transfer.camera.ProjectVideoOverlay
@@ -82,6 +90,8 @@ internal fun ProjectMusicLane(
     onVoiceover: () -> Unit,
     onOpenCaptions: () -> Unit,
     onOpenVideo: () -> Unit,
+    onTempoAnchor: (String, Long) -> Unit,
+    onTempoPreviewOpen: (Boolean) -> Unit,
 ) {
     val music = audio?.source
     val tracks = p.audioClips.map { it.source }.distinctBy { it.uri }
@@ -96,27 +106,14 @@ internal fun ProjectMusicLane(
     val sheetAudio = p.audioClips.firstOrNull { it.id == sheetAudioId }
     val sheetOverlay = p.videoOverlays.firstOrNull { it.id == sheetOverlayId }
 
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)) {
-        // An explicit panel with a scrolling row: three equal-weight buttons squeezed the last one («Монтаж» was cut)
-        // on a phone, and a toolbox reads better as one surface than as loose chips over the cards.
-        Surface(
-            Modifier.fillMaxWidth().padding(top = 4.dp),
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            tonalElevation = 2.dp,
-        ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)) {
-                Column(Modifier.padding(start = 4.dp, bottom = 4.dp)) {
-                    Text(
-                        tr("Инструменты", "Tools"),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (music != null) TrackState(peaks, failed, analysing)
-                }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 1.dp)) {
+        Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp)) {
+                if (music != null) TrackState(peaks, failed, analysing)
                 Row(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Tool(tr("Видео", "Video"), Icons.Filled.Videocam, onClick = onOpenVideo)
                     Tool(tr("Звук", "Sound"), Icons.Filled.VolumeUp) {
@@ -141,7 +138,9 @@ internal fun ProjectMusicLane(
     when (sheet) {
         Sheet.SOUND -> SoundSheet(vm, p, sheetAudio.takeIf { sheetOverlay == null }, sheetOverlay,
             onPick = if (groupId == null) ({ onChooseAudio(true) }) else null, onDismiss = { sheet = Sheet.NONE })
-        Sheet.TEMPO -> sheetAudio?.let { TempoSheet(vm, it, it.sourceAt(clockMs), onDismiss = { sheet = Sheet.NONE }) }
+        Sheet.TEMPO -> sheetAudio?.let {
+            TempoSheet(vm, it, it.sourceAt(clockMs), it.contains(clockMs), onTempoAnchor, onTempoPreviewOpen, onDismiss = { sheet = Sheet.NONE })
+        }
         Sheet.MONTAGE -> MontageSheet(vm, p, groupId, onDismiss = { sheet = Sheet.NONE })
         Sheet.HISTORY -> HistorySheet(vm, p.id, onDismiss = { sheet = Sheet.NONE })
         Sheet.NONE -> Unit
@@ -218,19 +217,14 @@ private fun Tool(name: String, icon: ImageVector, enabled: Boolean = true, onCli
     FilledTonalButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = Modifier.width(96.dp).height(62.dp),
-        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+        modifier = Modifier.height(40.dp),
+        shape = RoundedCornerShape(5.dp),
+        contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp),
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Icon(icon, null, Modifier.size(18.dp))
-            Spacer(Modifier.height(2.dp))
-            Text(
-                name,
-                style = MaterialTheme.typography.labelMedium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+        Icon(icon, null, Modifier.size(15.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(name, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+
     }
 }
 /** All the sound there is: the track (picked, replaced, taken off) and the two levels under it. */
@@ -292,7 +286,8 @@ private fun SoundSheet(vm: CameraController, project: Project, audio: ProjectAud
 /** All the rhythm there is: the grid by hand, the tap, the metronome that sounds it, and the drop. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TempoSheet(vm: CameraController, clip: ProjectAudioClip, sourceClockMs: Long, onDismiss: () -> Unit) {
+private fun TempoSheet(vm: CameraController, clip: ProjectAudioClip, sourceClockMs: Long, cursorInClip: Boolean,
+                       onAnchor: (String, Long) -> Unit, onPreviewOpen: (Boolean) -> Unit, onDismiss: () -> Unit) {
     val music = clip.source
     val bpm = remember(music.beats) { MusicGrid.bpm(music.beats) }
     val range = remember(music.beats) { MusicGrid.tempoRange(music.beats) }
@@ -300,6 +295,18 @@ private fun TempoSheet(vm: CameraController, clip: ProjectAudioClip, sourceClock
     val rigidBpm = remember(music.beats) { MusicGrid.rigidBpm(music.beats) }
     val currentBpm = rigidBpm ?: MusicGrid.bpmAt(music.beats, sourceClockMs)
     var fixedTempo by remember(music.uri) { mutableStateOf<Pair<Long, String>?>(null) }
+    var changeTempo by remember(music.uri) { mutableStateOf<Pair<Long, String>?>(null) }
+    var manageAnchors by remember(music.uri) { mutableStateOf(false) }
+    val canAnchor = cursorInClip && sourceClockMs in 0 until music.lengthMs
+    val analysing = music.uri in vm.musicAnalysing
+    val suggestion = if (currentBpm > 0) "%.2f".format(currentBpm) else ""
+    fun addAnchor(at: Long, bpm: Double?) {
+        vm.editProjectAudioSource(clip.id, Phrase("Добавлена опора темпа", "Added tempo anchor")) {
+            it.withTempoAnchors(it.tempoAnchors.filterNot { old -> old.atMs == at } + TempoAnchor(at, bpm))
+        }
+        onAnchor(clip.id, at)
+        onDismiss()
+    }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
@@ -321,9 +328,28 @@ private fun TempoSheet(vm: CameraController, clip: ProjectAudioClip, sourceClock
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            GridRow(vm, clip, bpm, moving) {
+            if (music.tempoAnchors.isEmpty()) GridRow(vm, clip, bpm, moving) {
                 fixedTempo = sourceClockMs to if (currentBpm > 0.0) "%.1f".format(currentBpm) else ""
             }
+            TextButton({ addAnchor(sourceClockMs, null) }, enabled = canAnchor) {
+                Text(tr("Первая доля здесь", "Downbeat here"))
+            }
+            TextButton({ changeTempo = sourceClockMs to suggestion }, enabled = canAnchor) {
+                Text(tr("Смена темпа здесь", "Tempo change here"))
+            }
+            if (music.tempoAnchors.isNotEmpty()) TextButton({ manageAnchors = true }) {
+                Text(tr("Ручные точки · %s", "Manual anchors · %s").format(music.tempoAnchors.size))
+            }
+            Row {
+                TextButton({ vm.reanalyseProjectTempo(clip.id, false); onDismiss() }, enabled = !analysing) {
+                    Text(tr("Быстрый анализ", "Quick analysis"))
+                }
+                TextButton({ vm.reanalyseProjectTempo(clip.id, true); onDismiss() }, enabled = !analysing) {
+                    Text(tr("Углублённый", "Deep analysis"))
+                }
+            }
+            if (music.deepTempo) Text(tr("Текущая сетка: углублённый анализ", "Current grid: deep analysis"),
+                style = MaterialTheme.typography.bodySmall)
             // The analysis says how sure it is; a low certainty is shown where the grid is corrected, not buried in a log.
             if (music.gridVersion >= app.goultra.transfer.camera.BeatGrid.ANALYSIS_VERSION &&
                 music.beats.isNotEmpty() && music.gridConfidence < 0.20
@@ -341,6 +367,40 @@ private fun TempoSheet(vm: CameraController, clip: ProjectAudioClip, sourceClock
                 Text(tr("Метроном", "Metronome"), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                 Switch(AppPrefs.metronome, { AppPrefs.chooseMetronome(it) })
             }
+        }
+    }
+    if (manageAnchors) {
+        AlertDialog(
+            onDismissRequest = { manageAnchors = false },
+            title = { Text(tr("Ручные точки темпа", "Manual tempo anchors")) },
+            text = {
+                Column {
+                    Text(tr("Время в исходнике", "Source time"), style = MaterialTheme.typography.labelMedium)
+                    if (music.tempoAnchors.isEmpty()) Text(tr("Точек нет", "No anchors"))
+                    LazyColumn(Modifier.heightIn(max = 300.dp)) {
+                        itemsIndexed(music.tempoAnchors, key = { _, anchor -> anchor.atMs }) { _, anchor ->
+                            val detail = anchor.bpm?.let { "%.2f BPM".format(it) } ?: tr("Первая доля", "Downbeat")
+                            val time = anchorTime(anchor.atMs)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(time, style = MaterialTheme.typography.bodyMedium)
+                                    Text(detail, style = MaterialTheme.typography.bodySmall)
+                                }
+                                IconButton({ vm.deleteTempoAnchor(clip.id, anchor.atMs) }) {
+                                    Icon(Icons.Filled.Delete, tr("Удалить точку %s", "Delete anchor at %s").format(time))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton({ manageAnchors = false }) { Text(tr("Готово", "Done")) } },
+        )
+    }
+    changeTempo?.let { (at, bpm) ->
+        TempoAnchorBpmDialog(bpm, clip, at, onPreviewOpen, onDismiss = { changeTempo = null }) { value ->
+            changeTempo = null
+            addAnchor(at, value)
         }
     }
     fixedTempo?.let { (anchor, suggestion) ->
@@ -369,6 +429,110 @@ private fun TempoSheet(vm: CameraController, clip: ProjectAudioClip, sourceClock
         )
     }
 }
+
+@Composable
+private fun TempoAnchorBpmDialog(initial: String, clip: ProjectAudioClip, at: Long, onPreviewOpen: (Boolean) -> Unit,
+                                 onDismiss: () -> Unit, onSave: (Double) -> Unit) {
+    var entered by remember(initial) { mutableStateOf(initial) }
+    var taps by remember { mutableStateOf(emptyList<Long>()) }
+    val bpm = entered.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it in 20.0..400.0 }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(tr("Темп с этой точки", "Tempo from this point")) },
+        text = {
+            Column {
+                OutlinedTextField(entered, { entered = it }, label = { Text("BPM") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), singleLine = true)
+                TapTempoPlayback(clip, at, onPreviewOpen)
+                TextButton({
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    taps = if (now - (taps.lastOrNull() ?: 0L) > 2_000L) listOf(now) else (taps + now).takeLast(8)
+                    if (taps.size >= 3) {
+                        val value = 60_000.0 * (taps.size - 1) / (taps.last() - taps.first()).coerceAtLeast(1L)
+                        if (value in 20.0..400.0) entered = "%.2f".format(value)
+                    }
+                }) { Text(tr("Настучать темп", "Tap tempo")) }
+            }
+        },
+        confirmButton = { TextButton({ bpm?.let(onSave) }, enabled = bpm != null) { Text(tr("Применить", "Apply")) } },
+        dismissButton = { TextButton(onDismiss) { Text(tr("Отмена", "Cancel")) } },
+    )
+}
+
+@Composable
+private fun TapTempoPlayback(clip: ProjectAudioClip, at: Long, onOpen: (Boolean) -> Unit) {
+    val context = LocalContext.current
+    val start = at.coerceIn(clip.fromMs, (clip.sourceEndMs - 1).coerceAtLeast(clip.fromMs))
+    val player = remember(context, clip.source.uri, start, clip.sourceEndMs) {
+        ExoPlayer.Builder(context).build()
+    }
+    var running by remember(player) { mutableStateOf(false) }
+    KeepScreenAwake(player)
+    DisposableEffect(player) {
+        onOpen(true)
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED) {
+                    player.pause()
+                    player.seekTo(0)
+                    running = false
+                }
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                running = false
+            }
+        }
+        player.addListener(listener)
+        onDispose {
+            player.release()
+            onOpen(false)
+        }
+    }
+    TextButton({
+        if (running) {
+            player.pause()
+            player.seekTo(0)
+        } else {
+            if (player.mediaItemCount == 0) {
+                val bounds = MediaItem.ClippingConfiguration.Builder()
+                    .setStartPositionMs(start).setEndPositionMs(clip.sourceEndMs.coerceAtLeast(start + 1)).build()
+                player.setMediaItem(MediaItem.Builder().setUri(clip.source.uri).setClippingConfiguration(bounds).build())
+            }
+            player.seekTo(0)
+            player.prepare()
+            player.play()
+        }
+        running = !running
+    }) { Text(if (running) tr("Стоп", "Stop") else tr("Воспроизвести отсюда", "Play from here")) }
+}
+
+@Composable
+internal fun TempoAnchorControls(anchor: TempoAnchor, clip: ProjectAudioClip, onPreviewOpen: (Boolean) -> Unit,
+                                 onMove: (Long) -> Unit,
+                                 onBpm: (Double) -> Unit, onDelete: () -> Unit) {
+    val projectMs = clip.projectAt(anchor.atMs)
+    var editing by remember(anchor.atMs) { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            Text(anchorTime(projectMs), style = MaterialTheme.typography.labelMedium)
+            TextButton({ onMove(-10) }) { Text("−10") }
+            TextButton({ onMove(-1) }) { Text("−1") }
+            TextButton({ onMove(1) }) { Text("+1") }
+            TextButton({ onMove(10) }) { Text("+10") }
+            if (anchor.bpm != null) {
+                TextButton({ editing = true }) { Text("%.2f BPM".format(anchor.bpm)) }
+            } else Text(tr("Первая доля", "Downbeat"), style = MaterialTheme.typography.labelMedium)
+        }
+        IconButton(onDelete) { Icon(Icons.Filled.Delete, tr("Удалить точку темпа", "Delete tempo anchor")) }
+    }
+    if (editing) TempoAnchorBpmDialog("%.2f".format(anchor.bpm), clip, anchor.atMs, onPreviewOpen, onDismiss = { editing = false }) {
+        onBpm(it)
+        editing = false
+    }
+}
+private fun anchorTime(ms: Long): String = "%d:%02d.%03d".format(ms / 60_000, ms / 1000 % 60, ms % 1000)
+
 /**
  * The grid by hand (P3, plan §1): a tap tempo against what the analysis found, a beat a minute slower or faster, the
  * pace halved or doubled, and the whole grid shifted a few ms. Two rows, the tempo over the shape, so nothing crowds.

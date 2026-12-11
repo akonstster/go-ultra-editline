@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -29,6 +30,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -49,6 +51,26 @@ private val Ease = CubicBezierEasing(0.2f, 0f, 0.1f, 1f)
 fun Splash(onDone: () -> Unit) {
     val progress = remember { Animatable(0f) }
     val fade = remember { Animatable(1f) }
+    val context = LocalContext.current
+    val soundEnabled = AppPrefs.splashSound
+    val sound = remember(context, soundEnabled) {
+        if (!soundEnabled || context.getSystemService(android.media.AudioManager::class.java).ringerMode !=
+            android.media.AudioManager.RINGER_MODE_NORMAL) null
+        else runCatching {
+            val attributes = android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+            android.media.MediaPlayer.create(context, R.raw.editline_signature, attributes,
+                android.media.AudioManager.AUDIO_SESSION_ID_GENERATE)
+        }.getOrNull()
+    }
+    DisposableEffect(sound) { onDispose { sound?.release() } }
+    LaunchedEffect(sound) {
+        if (sound != null) {
+            kotlinx.coroutines.delay(910)
+            sound.start()
+        }
+    }
     LaunchedEffect(Unit) {
         progress.animateTo(1f, tween(2600, easing = LinearEasing))
         kotlinx.coroutines.delay(700)
@@ -79,11 +101,14 @@ fun Splash(onDone: () -> Unit) {
                     scaleY = s
                     alpha = min(1f, progress.value / 0.25f)
                     rotationZ = lerp(-14f, -4f, t)
+                    rotationY = lerp(-27f, 0f, t)
+                    cameraDistance = 13f * density
                 },
             ) {
                 CameraArt(
                     Modifier.fillMaxSize().shadow(18.dp, RoundedCornerShape(24), ambientColor = Color(0x33000000), spotColor = Color(0x44000000)),
                     withPod = false,
+                    sunSweep = (progress.value - 0.30f) / 0.34f,
                 )
             }
         }

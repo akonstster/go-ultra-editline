@@ -14,6 +14,9 @@ import app.goultra.transfer.R
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.view.LayoutInflater
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -59,6 +62,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.ViewColumn
 import androidx.compose.material3.Slider
@@ -95,6 +101,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
 import app.goultra.transfer.camera.CameraFile
 import app.goultra.transfer.camera.ProjectClip
+import app.goultra.transfer.camera.ProjectBranding
 import app.goultra.transfer.camera.ProjectMusic
 import app.goultra.transfer.camera.ProjectAudioClip
 
@@ -233,6 +240,11 @@ internal fun ProjectPreview(
     draftVideoFrame: ((Long) -> ProjectClip?)? = null,
     voiceover: ProjectVoiceover,
     editorOpen: Boolean,
+    workRange: LongRange? = null,
+    workIn: Long? = null,
+    workOut: Long? = null,
+    onMarkWork: ((Long, Boolean) -> Unit)? = null,
+    onClearWork: () -> Unit = {},
 ) {
     val context = LocalContext.current
     // Every piece with its file: the real one, or — out of reach — a stand-in played as its card's frame.
@@ -255,6 +267,11 @@ internal fun ProjectPreview(
     val onLiveFallbackNow by rememberUpdatedState(onLiveFallback)
     LaunchedEffect(liveFailed) { onLiveFallbackNow(liveFailed) }
     var playing by remember { mutableStateOf(false) }
+    var reviewLoop by remember { mutableStateOf(false) }
+    var reviewingRange by remember { mutableStateOf(false) }
+    var replayFrom by remember { mutableLongStateOf(0L) }
+    val rangeNow by rememberUpdatedState(workRange)
+    KeepScreenAwake(playing)
     var playStartedAt by remember { mutableLongStateOf(0L) }
     var dragging by remember { mutableStateOf<Float?>(null) }
     val availableProxyVersion = vm.previewProxyVersion
@@ -439,12 +456,16 @@ internal fun ProjectPreview(
         player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
 
     fun applyVideoGain(source: ProjectClip? = inPlayer.getOrNull(player.currentMediaItemIndex)?.clip) {
-        player.volume = (videoVolumeNow * (source?.sourceSoundGain ?: 1.0)).toFloat().coerceIn(0f, 1f) *
+        val level = if (source?.file == ProjectBranding.ENDING) 1.0 else videoVolumeNow
+        player.volume = (level * (source?.sourceSoundGain ?: 1.0)).toFloat().coerceIn(0f, 1f) *
             voiceover.playbackGain
     }
 
     fun setPlaying(enabled: Boolean) {
-        if (enabled && !playing) playStartedAt = shown
+        if (enabled && !playing) {
+            playStartedAt = shown
+            replayFrom = shown
+        }
         playing = enabled
         if (enabled) {
             musicPlayer?.volume = voiceover.playbackGain
@@ -715,9 +736,16 @@ internal fun ProjectPreview(
             if (dragging == null && (playing || musicAt != null || now.isNotEmpty() && shown <= totalMs)) {
                 shown = (musicAt ?: pictureAt).coerceIn(0L, shownTotal)
                 val videoEnded = player.playbackState == Player.STATE_ENDED
-                if (playing && (musicAt != null && (shown >= shownTotal || musicPlayer?.playbackState == Player.STATE_ENDED) ||
-                    musicAt == null && videoEnded)) {
-                    setPlaying(false)
+                val finished = musicAt != null && (shown >= shownTotal || musicPlayer?.playbackState == Player.STATE_ENDED) ||
+                    musicAt == null && videoEnded
+                val repeatRange = rangeNow.takeIf { (reviewingRange || reviewLoop) && !voiceover.recording }
+                val end = repeatRange?.let { it.last + 1 }
+                if (playing && (finished || end != null && shown >= end)) {
+                    if (reviewLoop && !voiceover.recording) seekProject(repeatRange?.first ?: 0L)
+                    else {
+                        setPlaying(false)
+                        if (end != null && shown != end) seekProject(end)
+                    }
                 }
             }
             val syncAt = musicAt?.takeIf {
@@ -748,13 +776,16 @@ internal fun ProjectPreview(
             onClockNow(dragging?.toLong() ?: shown, playing && dragging == null)
             // The line and the slider need a moving clock, not a 20 Hz recomposition of the whole screen: at
             // 20 Hz the UI missed ~21 % of frame deadlines on the phone while the film was playing (gfxinfo).
-            delay(if (playing) 100 else 200)
+            val end = rangeNow?.last?.plus(1)?.takeIf { reviewingRange || reviewLoop }
+            val untilRangeEnd = (end ?: Long.MAX_VALUE) - shown
+            delay(if (playing) (untilRangeEnd - 12L).coerceIn(12L, 100L) else 200L)
         }
     }
     // A card tapped: the preview jumps to that piece — video or photo alike — and plays on from it.
     LaunchedEffect(play, signature, editorOpen) {
         val at = inPlayer.indexOfFirst { it.at.index == play }
         if (at >= 0 && !editorOpen) {
+            reviewingRange = false
             seekProject(clockAt(lengthsOf(inPlayer.map { it.clip }), at, 0L))
             setPlaying(true)
         }
@@ -794,9 +825,10 @@ internal fun ProjectPreview(
                 val h = file.height ?: return@let null
                 if (w > 0 && h > 0) w.toFloat() / h else null
             } ?: aspect
-        val framing = framingDraft ?: piece?.let { items.getOrNull(current)?.clip?.framing } ?: ClipFraming()
+        val sourceFraming = piece?.let { items.getOrNull(current)?.clip?.framing } ?: ClipFraming()
+        val framing = framingDraft?.let { it.copy(crop = it.crop ?: sourceFraming.crop) } ?: sourceFraming
         val fit = if (piece?.composited == true || livePicture != null) FrameFit.FIT else framing.fit ?: frame.fit
-        val placement = framing.placement(inputAspect, aspect, fit)
+        val placement = framing.placement(if (framingDraft != null) framing.crop?.aspect(inputAspect) ?: inputAspect else inputAspect, aspect, fit)
         val texture = frame.fit == FrameFit.FILL || clips.any { it.value.framing.fit == FrameFit.FILL } || framingDraft != null
         val moveNow by rememberUpdatedState(onReframe)
         val frameNow by rememberUpdatedState(framing)
@@ -884,7 +916,10 @@ internal fun ProjectPreview(
             val cursor = seek ?: dragging?.toLong() ?: if (waitingForLive) playStartedAt else shown
             val draftFrame = draftVideoFrame?.invoke(cursor)
             val stillFrame = if (draftFrame != null) draftFrame to 0L
-            else if (framingDraft == null && (!playing || dragging != null || wantsLive && livePicture?.hasFrame != true)) {
+            else if (framingDraft != null && framing.crop?.isFull == false && piece != null) {
+                val offset = (cursor - pieceStarts.getOrElse(current) { cursor }).coerceIn(0L, (piece.clip.durationMs - 1).coerceAtLeast(0L))
+                piece.clip.copy(framing = framing) to offset
+            } else if (framingDraft == null && (!playing || dragging != null || wantsLive && livePicture?.hasFrame != true)) {
                 val index = pieceStarts.indexOfLast { it <= cursor }
                 val cursorPiece = items.getOrNull(index)
                 val startingLive = wantsLive && livePicture?.hasFrame != true
@@ -919,7 +954,12 @@ internal fun ProjectPreview(
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = {
-                if (!playing && shownTotal > 0L && shown >= shownTotal) seekProject(0L)
+                if (!playing) {
+                    reviewingRange = false
+                    val loopRange = workRange.takeIf { reviewLoop }
+                    if (loopRange != null && shown !in loopRange) seekProject(loopRange.first)
+                    else if (shownTotal > 0L && shown >= shownTotal) seekProject(0L)
+                }
                 setPlaying(!playing)
             }, enabled = framingDraft == null && (clips.isNotEmpty() || musicPlayer != null)) {
                 Icon(
@@ -957,11 +997,38 @@ internal fun ProjectPreview(
                 Modifier.padding(start = 8.dp),
                 fontSize = 12.sp,
             )
-            if (onOpenFraming != null && framingDraft == null) IconButton(onOpenFraming, Modifier.size(40.dp)) {
-                Icon(Icons.Filled.Crop, tr("Кадрирование", "Framing"))
-            }
-            if (onOpenLayout != null && framingDraft == null) IconButton(onOpenLayout, Modifier.size(40.dp)) {
-                Icon(Icons.Filled.ViewColumn, tr("Править раскладку", "Edit layout"))
+        }
+        if (framingDraft == null && (onOpenFraming != null || onOpenLayout != null || onMarkWork != null)) {
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                if (onOpenFraming != null) IconButton(onOpenFraming, Modifier.size(36.dp)) {
+                    Icon(Icons.Filled.Crop, tr("Кадрирование", "Framing"), Modifier.size(19.dp))
+                }
+                if (onOpenLayout != null) IconButton(onOpenLayout, Modifier.size(36.dp)) {
+                    Icon(Icons.Filled.ViewColumn, tr("Править раскладку", "Edit layout"), Modifier.size(19.dp))
+                }
+                if (onMarkWork != null) {
+                    TextButton({ onMarkWork(shown, true) }, enabled = shownTotal > 0L, modifier = Modifier.height(36.dp)) {
+                        Text(tr("Начало", "In"), color = if (workIn != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                    }
+                    TextButton({ onMarkWork(shown, false) }, enabled = shownTotal > 0L, modifier = Modifier.height(36.dp)) {
+                        Text(tr("Конец", "Out"), color = if (workOut != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                    }
+                    IconButton({
+                        reviewingRange = workRange != null
+                        seekProject(workRange?.first ?: replayFrom.coerceIn(0L, (shownTotal - 1).coerceAtLeast(0L)))
+                        setPlaying(true)
+                    }, Modifier.size(36.dp), enabled = shownTotal > 0L && !voiceover.recording) {
+                        Icon(Icons.Filled.Replay, tr("Играть сначала", "Play from start"), Modifier.size(19.dp))
+                    }
+                    IconButton({ reviewLoop = !reviewLoop }, Modifier.size(36.dp), enabled = shownTotal > 0L) {
+                        Icon(Icons.Filled.Repeat, tr("Повтор", "Loop"), Modifier.size(19.dp),
+                            tint = if (reviewLoop) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                    }
+                    if (workIn != null || workOut != null) IconButton(onClearWork, Modifier.size(36.dp)) {
+                        Icon(Icons.Filled.Close, tr("Сбросить границы", "Clear work range"), Modifier.size(17.dp))
+                    }
+                }
             }
         }
         if (audioFailed || playing && audioBuffering) {

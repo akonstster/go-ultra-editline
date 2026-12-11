@@ -316,6 +316,7 @@ internal val TEXT_JA: Map<String, String> = mapOf(
     "Serial number" to "シリアル番号",
     "Set up the camera again" to "カメラを再設定",
     "Settings" to "設定",
+    "Help" to "ヘルプ",
     "Several cameras nearby. Pick yours — its name is on its screen and box:" to "近くに複数のカメラ。自分のを選んでください — 名前は画面にあります:",
     "Share" to "共有",
     "Sharpness" to "シャープ",

@@ -385,6 +385,17 @@ object Downloader {
     fun saveClip(context: Context, name: String, takenAtMillis: Long?, write: (java.io.FileDescriptor) -> Unit): Uri =
         saveFile(context, name, "video/mp4", takenAtMillis, write)
 
+    fun saveProjectClip(context: Context, name: String, write: (java.io.FileDescriptor) -> Unit): Uri {
+        val now = System.currentTimeMillis()
+        return saveClip(context, name, now) { fd ->
+            write(fd)
+            // Some galleries use the movie header date independently of the MediaStore row.
+            runCatching { stampMp4MovieDate(fd, now) }.onFailure { error ->
+                android.util.Log.w("GoUltraExport", "Couldn't update the movie creation date", error)
+            }
+        }
+    }
+
     /** A file made on the phone (a clip, a photo with its colour) saved as [name] in DCIM/Camera, in the collection of its [mime]. */
     fun saveFile(context: Context, name: String, mime: String, takenAtMillis: Long?, write: (java.io.FileDescriptor) -> Unit): Uri {
         val resolver = context.contentResolver

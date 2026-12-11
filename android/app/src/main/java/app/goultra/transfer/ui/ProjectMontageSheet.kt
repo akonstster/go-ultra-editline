@@ -38,6 +38,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import app.goultra.transfer.camera.BeatGrid
 import app.goultra.transfer.camera.CutawayMode
+import app.goultra.transfer.camera.CameraPlan
+import app.goultra.transfer.camera.CameraRole
+import app.goultra.transfer.camera.ShotSize
 import app.goultra.transfer.camera.Dynamics
 import app.goultra.transfer.camera.Project
 import app.goultra.transfer.camera.MulticamGroup
@@ -159,7 +162,10 @@ internal fun MontageSheet(vm: CameraController, project: Project, groupId: Strin
                     )
                 }
             }
-            if (group != null) CutawayModePicker(group.cutawayMode) { vm.setCutawayMode(group.id, it) }
+            if (group != null) {
+                CameraPlanPicker(group) { camera, plan -> vm.setCameraPlan(group.id, camera, plan) }
+                CutawayModePicker(group.cutawayMode) { vm.setCutawayMode(group.id, it) }
+            }
             Text(
                 when {
                     blocked -> tr(
@@ -345,6 +351,87 @@ internal fun MontageSheet(vm: CameraController, project: Project, groupId: Strin
             },
         )
     }
+}
+
+@Composable
+private fun CameraPlanPicker(group: MulticamGroup, onSelect: (Int, CameraPlan) -> Unit) {
+    val cameras = remember(group.montage.takes) {
+        group.montage.takes.filterNot { it.cutaway }.map { it.camera }.distinct().sorted()
+    }
+    if (cameras.isEmpty()) return
+    var expanded by remember(group.id) { mutableStateOf(false) }
+    val primary = cameras.firstOrNull { group.cameraPlans[it]?.role == CameraRole.PRIMARY }
+    TextButton({ expanded = !expanded }) {
+        Text(if (primary == null) tr("Роли камер", "Camera roles")
+            else tr("Роли камер · основная %s", "Camera roles · main %s").format(primary))
+    }
+    if (expanded) {
+        for (camera in cameras) androidx.compose.runtime.key(camera) {
+            val plan = group.cameraPlans[camera] ?: CameraPlan()
+            Text(tr("Камера %s", "Camera %s").format(camera), style = MaterialTheme.typography.labelLarge)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                CameraPlanMenu(plan.role, CameraRole.entries, ::cameraRoleLabel, ::cameraRoleHint, Modifier.weight(1f)) {
+                    onSelect(camera, plan.copy(role = it))
+                }
+                CameraPlanMenu(plan.size, ShotSize.entries, ::shotSizeLabel, ::shotSizeHint, Modifier.weight(1f)) {
+                    onSelect(camera, plan.copy(size = it))
+                }
+            }
+        }
+        Text(tr("Роль определяет, когда включать камеру. Крупность помогает выбрать подходящий кадр среди доступных.",
+            "The role controls when an angle is used. Shot size helps pick among the available angles."),
+            style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun <T> CameraPlanMenu(current: T, options: List<T>, label: (T) -> String, hint: (T) -> String, modifier: Modifier,
+                               onSelect: (T) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box(modifier) {
+        TextButton({ open = true }) { Text(label(current) + " ▾") }
+        DropdownMenu(open, onDismissRequest = { open = false }) {
+            for (option in options) DropdownMenuItem(text = {
+                Column(Modifier.width(232.dp).padding(vertical = 4.dp)) {
+                    Text(label(option), style = MaterialTheme.typography.bodyMedium)
+                    Text(hint(option), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }, onClick = {
+                onSelect(option)
+                open = false
+            })
+        }
+    }
+}
+
+private fun cameraRoleLabel(role: CameraRole): String = when (role) {
+    CameraRole.AUTO -> tr("Авто", "Auto")
+    CameraRole.PRIMARY -> tr("Основная", "Main")
+    CameraRole.BACKUP -> tr("Подстраховка", "Backup")
+    CameraRole.ACCENT -> tr("Для акцентов", "For accents")
+}
+
+private fun cameraRoleHint(role: CameraRole): String = when (role) {
+    CameraRole.AUTO -> tr("Обычный ракурс. Уступает основной камере.", "A regular angle. The main camera takes priority.")
+    CameraRole.PRIMARY -> tr("Держит длинный план, пока есть запись с этой камеры.", "Holds the shot while this angle has footage.")
+    CameraRole.BACKUP -> tr("Подхватывает, когда основные и обычные ракурсы недоступны.", "Takes over when main and regular angles are unavailable.")
+    CameraRole.ACCENT -> tr("Коротко включается на дропе, если есть синхронный кадр.", "Briefly takes the shot at a drop when synced footage is available.")
+}
+
+private fun shotSizeLabel(size: ShotSize): String = when (size) {
+    ShotSize.UNSPECIFIED -> tr("Любой план", "Any shot size")
+    ShotSize.WIDE -> tr("Общий", "Wide")
+    ShotSize.MEDIUM -> tr("Средний", "Medium")
+    ShotSize.CLOSE -> tr("Крупный", "Close-up")
+}
+
+private fun shotSizeHint(size: ShotSize): String = when (size) {
+    ShotSize.UNSPECIFIED -> tr("Крупность этой камеры неизвестна.", "This angle has no specified shot size.")
+    ShotSize.WIDE -> tr("Вся сцена или группа. Помогает показать, где всё происходит.", "The whole stage or group. Helps establish the space.")
+    ShotSize.MEDIUM -> tr("Исполнитель или часть сцены. Видны движение и окружение.", "A performer or part of the stage. Shows action and context.")
+    ShotSize.CLOSE -> tr("Лицо, руки или инструмент. Приоритет среди акцентных ракурсов на дропе.",
+        "A face, hands, or an instrument. Preferred among accent angles at a drop.")
 }
 
 @Composable

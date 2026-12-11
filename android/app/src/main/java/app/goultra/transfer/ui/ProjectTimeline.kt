@@ -29,6 +29,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -65,11 +67,13 @@ import app.goultra.transfer.camera.ProjectVideoOverlay
 import app.goultra.transfer.camera.AudioLane
 import app.goultra.transfer.camera.AudioOverlap
 import app.goultra.transfer.camera.audioClipsOverlap
+import app.goultra.transfer.camera.Multicam
 import app.goultra.transfer.camera.MulticamGroup
 import app.goultra.transfer.camera.MulticamCutaway
 import app.goultra.transfer.camera.PositionedText
 import app.goultra.transfer.camera.MulticamTake
 import app.goultra.transfer.camera.TrackAudio
+import app.goultra.transfer.camera.withTempoAnchors
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -208,6 +212,11 @@ internal fun ProjectTimeline(
     onSplitSourceEdited: (TimelineSplitSource, Long) -> Unit = { _, _ -> },
     onOverlayDragFocus: (ProjectVideoOverlay) -> Unit = {},
     onVideoDraft: (VideoDragDraft?) -> Unit = {},
+    onTempoPreviewOpen: (Boolean) -> Unit = {},
+    videoInfo: List<TimelineVideoInfo> = emptyList(),
+    renderedVideo: List<ProjectClip> = emptyList(),
+    upscale: List<Float> = emptyList(),
+    workRange: LongRange? = null,
 ) {
     val density = LocalDensity.current
     val context = LocalContext.current
@@ -300,16 +309,21 @@ internal fun ProjectTimeline(
     fun visibleScroll(): Float = scroll - headTravelPx
     fun rowAt(y: Float): Int = (y / rowHeightNow).toInt()
         .coerceIn(0, rowCountNow)
-    fun jumpDrop(clip: ProjectAudioClip, at: Long) {
+    fun jumpDrop(clip: ProjectAudioClip, at: Long, tempo: Boolean = false) {
         dropEditorClipId = clip.id
-        dropSelection = DropSelection(clip.id, at)
+        dropSelection = DropSelection(clip.id, at, tempo)
         seekNow(clip.projectAt(at), clip.id)
     }
-    fun moveDrop(clip: ProjectAudioClip, from: Long, wanted: Long): Boolean {
+    fun moveDrop(clip: ProjectAudioClip, from: Long, wanted: Long, tempo: Boolean = false): Boolean {
         if (clip.durationMs <= 0L) return false
         val at = wanted.coerceIn(clip.fromMs, clip.sourceEndMs - 1)
-        if (at != from && !vm.editProjectAudioSource(clip.id, Phrase("Перемещён дроп", "Moved drop")) { it.movedDrop(from, at) }) return false
-        jumpDrop(clip, at)
+        val action = if (tempo) Phrase("Перемещена опора темпа", "Moved tempo anchor") else Phrase("Перемещён дроп", "Moved drop")
+        if (at != from && !vm.editProjectAudioSource(clip.id, action) { music ->
+                if (!tempo) music.movedDrop(from, at)
+                else if (music.tempoAnchors.any { it.atMs == at }) music
+                else music.withTempoAnchors(music.tempoAnchors.map { if (it.atMs == from) it.copy(atMs = at) else it })
+            }) return false
+        jumpDrop(clip, at, tempo)
         return true
     }
     val scrollState = rememberScrollableState { delta ->
@@ -393,18 +407,39 @@ internal fun ProjectTimeline(
         }
     }
 
-    // The pieces' frames: the same ones their cards show, kept on the phone, so the lane is drawn with the camera away.
+    val pictures = remember(p.clips, starts, renderedVideo, videoInfo, showAngles) {
+        val ordinary = p.clips.mapIndexedNotNull { i, clip ->
+            if (MulticamGroup.isCard(clip.file)) null
+            else TimelinePicture(clip, starts[i], !showAngles || videoInfo.getOrNull(i)?.planStart == true)
+        }
+        if (showAngles) ordinary else (ordinary + renderedVideo.zip(videoInfo).mapNotNull { (clip, info) ->
+            info.groupFile?.let { TimelinePicture(clip, info.fromMs, info.planStart) }
+        }).sortedBy { it.startMs }
+    }
     val frames = remember(p.id) { mutableStateMapOf<String, ImageBitmap>() }
     val offline = remember(p.id) { mutableStateMapOf<String, Boolean>() }
-    LaunchedEffect(p.id, p.clips, vm.conn) {
-        for (c in p.clips) {
-            val file = vm.projectFile(c.file)
-            offline[c.file] = file == null
-            val key = frameKey(c)
-            if (frames.containsKey(key)) continue
-            val image = if (c.role == ProjectClip.Role.STILL) vm.thumbnail(file ?: vm.offlineFile(c.file))
-            else vm.timelineFrame(file ?: vm.offlineFile(c.file), c.fromMs, keep = true)
-            if (image != null) frames[key] = image
+    LaunchedEffect(p.id, pictures, vm.conn) {
+        snapshotFlow {
+            val g = geomNow()
+            val x = visibleScroll()
+            val margin = g.widthPx / 2f
+            if (g.widthPx <= 0f) emptyList() else pictures.filter { picture ->
+                picture.clip.file != Multicam.GAP_FILE && picture.clip.durationMs * g.pxPerMs >= 2f &&
+                    g.rawX(picture.startMs, x) < g.widthPx + margin && g.rawX(picture.endMs, x) > -margin
+            }.map { it.clip }.distinctBy(::frameKey)
+        }.collectLatest { visible ->
+            val keys = visible.mapTo(mutableSetOf(), ::frameKey)
+            frames.keys.toList().filterNot { it in keys }.forEach { frames.remove(it) }
+            for (c in visible) {
+                val file = vm.projectFile(c.file)
+                offline[c.file] = file == null
+                val key = frameKey(c)
+                if (frames.containsKey(key)) continue
+                val source = file ?: vm.offlineFile(c.file)
+                val image = if (c.role == ProjectClip.Role.STILL) vm.thumbnail(source)
+                    else vm.timelineFrame(source, c.fromMs, keep = true)
+                if (image != null) frames[key] = image
+            }
         }
     }
 
@@ -494,6 +529,7 @@ internal fun ProjectTimeline(
         Lane(
             clips = p.clips,
             starts = starts,
+            pictures = pictures,
             frames = frames,
             offline = offline,
             audio = audio,
@@ -502,6 +538,7 @@ internal fun ProjectTimeline(
             activeAudioId = activeAudioId,
             lockMasterAudio = !showAngles,
             multicamNames = p.multicamGroups.associate { it.file to it.name },
+            videoInfo = videoInfo, upscale = upscale, workRange = workRange, showAngles = showAngles,
             pendingAudio = { pendingAudio },
             pendingBeat = { pendingBeat },
             pendingRow = { pendingRow },
@@ -619,11 +656,15 @@ internal fun ProjectTimeline(
                                 else if (withinRow < audioRowHeight / 2f) fade.left else fade.right
                             val bandY = withinRow - if (clip == null) 0f else audioBandOffset(clip, at, fadesNow[clip.id], audioRowHeight)
                             if (clip != null && bandY in 0f..dropHead) {
-                                val mark = clip.visibleDrops().minByOrNull {
-                                    abs(geometry.rawX(clip.projectAt(it), scroll) - down.position.x)
-                                }?.takeIf { abs(geometry.rawX(clip.projectAt(it), scroll) - down.position.x) <= dropHit }
-                                if (mark != null) {
-                                    val original = DropSelection(clip.id, mark)
+                                val rhythm = clip.visibleDrops().map { DropSelection(clip.id, it) } +
+                                    clip.visibleTempoAnchors().map { DropSelection(clip.id, it.atMs, true) }
+                                fun distance(marker: DropSelection) =
+                                    abs(geometry.rawX(clip.projectAt(marker.sourceMs), scroll) - down.position.x)
+                                val original = rhythm.minWithOrNull(compareBy<DropSelection> { distance(it) }
+                                    .thenBy { if (it == dropSelection || it.tempo) 0 else 1 })
+                                    ?.takeIf { distance(it) <= dropHit }
+                                if (original != null) {
+                                    val mark = original.sourceMs
                                     if (dropEditorClipId != clip.id || dropSelection != original) {
                                         while (true) {
                                             val change = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
@@ -632,7 +673,7 @@ internal fun ProjectTimeline(
                                             ) break
                                             if (!change.pressed) {
                                                 change.consume()
-                                                jumpDrop(clip, mark)
+                                                jumpDrop(clip, mark, original.tempo)
                                                 break
                                             }
                                         }
@@ -648,7 +689,7 @@ internal fun ProjectTimeline(
                                             if (!change.pressed) {
                                                 change.consume()
                                                 val at = draggedDrop?.sourceMs ?: mark
-                                                if (!moveDrop(clip, mark, at)) jumpDrop(clip, mark)
+                                                if (!moveDrop(clip, mark, at, original.tempo)) jumpDrop(clip, mark, original.tempo)
                                                 break
                                             }
                                             change.consume()
@@ -807,7 +848,29 @@ internal fun ProjectTimeline(
     }
     val selection = dropSelection
     val clip = audio.firstOrNull { it.clip.id == dropEditorClipId }?.clip
-    if (clip != null) {
+    if (clip != null && selection?.tempo == true) {
+        val anchor = clip.source.tempoAnchors.firstOrNull { it.atMs == selection.sourceMs }
+        if (anchor == null) LaunchedEffect(selection) {
+            dropSelection = null
+            dropEditorClipId = null
+        }
+        else {
+            TempoAnchorControls(anchor, clip, onTempoPreviewOpen,
+                onMove = { delta -> moveDrop(clip, anchor.atMs, anchor.atMs + delta, true) },
+                onBpm = { bpm ->
+                    vm.editProjectAudioSource(clip.id, Phrase("Изменена опора темпа", "Edited tempo anchor")) { music ->
+                        music.withTempoAnchors(music.tempoAnchors.map { if (it.atMs == anchor.atMs) it.copy(bpm = bpm) else it })
+                    }
+                },
+                onDelete = {
+                    if (vm.deleteTempoAnchor(clip.id, anchor.atMs)) {
+                        dropSelection = null
+                        dropEditorClipId = null
+                    }
+                },
+            )
+        }
+    } else if (clip != null) {
         val selected = selection?.takeIf { it.clipId == clip.id && it.sourceMs in clip.visibleDrops() }?.sourceMs
         val cursor = clip.sourceAt(clockMs).takeIf { clip.contains(clockMs) }
         ProjectDropEditor(
@@ -857,6 +920,7 @@ internal fun ProjectTimeline(
 private fun Lane(
     clips: List<ProjectClip>,
     starts: List<Long>,
+    pictures: List<TimelinePicture>,
     frames: Map<String, ImageBitmap>,
     offline: Map<String, Boolean>,
     audio: List<AudioRow>,
@@ -865,6 +929,9 @@ private fun Lane(
     activeAudioId: String?,
     lockMasterAudio: Boolean,
     multicamNames: Map<String, String>,
+    videoInfo: List<TimelineVideoInfo>,
+    upscale: List<Float>,
+    workRange: LongRange?,
     pendingAudio: () -> ProjectAudioClip?,
     pendingBeat: () -> Long?,
     pendingRow: () -> Int?,
@@ -876,6 +943,7 @@ private fun Lane(
     clockMs: Long,
     playhead: () -> Long,
     shotHighlight: MulticamHighlight?,
+    showAngles: Boolean,
     selectedVideo: Int?,
     videoH: Float,
     musicTop: Float,
@@ -896,6 +964,9 @@ private fun Lane(
     )
     val text = rememberTextMeasurer()
     val multicamLabel = tr("Мультикам", "Multicam")
+    val infoLabels = listOf(tr("Нет видео", "No video"), tr("Перебивка", "Cutaway"), tr("Камера %s", "Camera %s"), tr("К%s", "C%s"))
+    val infoInk = MaterialTheme.colorScheme.onSurface
+    val planLabels = remember(videoInfo) { timelinePlanLabels(videoInfo) }
     // The grid is red on purpose: over the frames and the wave it must be the one thing seen at a glance.
     val tick = Color(0xFFFF5252).copy(alpha = 0.90f)
     val dropMark = Color(0xFF00E5FF)
@@ -912,27 +983,47 @@ private fun Lane(
         drawRect(background, Offset(0f, 0f), Size(size.width, videoH))
         if (audio.isNotEmpty()) drawRect(background, Offset(0f, musicTop), Size(size.width, musicH))
         val playing = g.pieceAt(clockMs)
-        clips.forEachIndexed { i, c ->
-            val left = g.x(starts.getOrElse(i) { 0L }, at)
-            val w = c.durationMs * g.pxPerMs
-            if (w <= 0f || left + w < 0f || left > size.width) return@forEachIndexed
-            val image = frames[frameKey(c)]
-            if (MulticamGroup.isCard(c.file)) {
-                drawRect(wave.copy(alpha = 0.20f), Offset(left, 0f), Size(w, videoH))
-                val x = left.coerceAtLeast(0f) + 5.dp.toPx()
-                val space = (minOf(size.width, left + w) - x).toInt()
-                if (space > 16.dp.toPx()) {
-                    val label = text.measure(multicamNames[c.file].orEmpty().ifBlank { multicamLabel }, labelStyle, overflow = TextOverflow.Ellipsis,
-                        maxLines = 1, constraints = Constraints(maxWidth = space))
-                    drawText(label, topLeft = Offset(x, (videoH - label.size.height) / 2))
-                }
-            } else if (image != null) frame(image, left, 0f, w, videoH)
+        for ((clip, start, planStart) in pictures) {
+            val left = g.rawX(start, at)
+            val w = clip.durationMs * g.pxPerMs
+            if (left > size.width) break
+            if (w <= 0f || left + w < 0f) continue
+            val image = frames[frameKey(clip)]
+            if (image != null) frame(image, left, 0f, w, videoH)
             else drawRect(placeholder, Offset(left, 0f), Size(w, videoH))
-            // A piece whose file is out of reach is dimmed, as on its card: the frame is a stand-in, not the film.
-            if (offline[c.file] == true) drawRect(offlineDim, Offset(left, 0f), Size(w, videoH))
-            if (i > 0) drawRect(gap, Offset(left - joint / 2f, 0f), Size(joint, videoH))
-            if (i == selectedVideo || i == playing && selectedVideo == null) {
+            if (offline[clip.file] == true) drawRect(offlineDim, Offset(left, 0f), Size(w, videoH))
+            if (start > 0L && planStart) drawRect(gap, Offset(left - joint / 2f, 0f), Size(joint, videoH))
+        }
+        if (!showAngles) clips.forEachIndexed { index, clip ->
+            val left = g.rawX(starts[index], at)
+            val w = clip.durationMs * g.pxPerMs
+            if (w <= 0f || left + w < 0f || left > size.width) return@forEachIndexed
+            if (MulticamGroup.isCard(clip.file)) {
+                val x = left.coerceAtLeast(0f) + 4.dp.toPx()
+                val space = (minOf(size.width, left + w) - x - 4.dp.toPx()).toInt()
+                if (space > 16.dp.toPx()) {
+                    val label = text.measure(multicamNames[clip.file].orEmpty().ifBlank { multicamLabel }, labelStyle,
+                        overflow = TextOverflow.Ellipsis, maxLines = 1, constraints = Constraints(maxWidth = space))
+                    val top = ((videoH - label.size.height) / 2).coerceAtLeast(0f)
+                    drawRect(labelBackground, Offset(x - 2.dp.toPx(), top),
+                        Size(label.size.width + 4.dp.toPx(), label.size.height.toFloat()))
+                    drawText(label, topLeft = Offset(x, top))
+                }
+            }
+            if (index == (selectedVideo ?: playing)) {
                 drawRect(playingEdge, Offset(left, 0f), Size(w, videoH), style = Stroke(width = thin))
+            }
+        }
+        drawTimelineVideoInfo(videoInfo, planLabels, upscale, videoH, { g.rawX(it, at) }, text, labelStyle, labelBackground, infoInk, infoLabels)
+        workRange?.let { range ->
+            val start = g.rawX(range.first, at)
+            val end = g.rawX(range.last + 1, at)
+            if (end > 0f && start < size.width) {
+                val left = start.coerceAtLeast(0f)
+                val right = end.coerceAtMost(size.width)
+                drawRect(wave, Offset(left, 0f), Size((right - left).coerceAtLeast(0f), 2.dp.toPx()))
+                for (x in listOf(start, end)) if (x in 0f..size.width)
+                    drawLine(wave, Offset(x, 0f), Offset(x, videoH), 1.dp.toPx())
             }
         }
         shotHighlight?.let { selected ->
@@ -1098,6 +1189,21 @@ private fun Lane(
             val clip = item.clip
             val top = musicTop + item.row * rowHeight
             val selected = dropSelection()
+            for (anchor in clip.visibleTempoAnchors()) {
+                val mark = DropSelection(clip.id, anchor.atMs, true)
+                val shown = if (mark == draggedFrom()) selected?.sourceMs ?: anchor.atMs else anchor.atMs
+                val time = clip.projectAt(shown)
+                val x = g.rawX(time, at)
+                if (x !in 0f..size.width) continue
+                val edge = top + audioBandOffset(clip, time, fadesByClip[clip.id], rowHeight)
+                val ink = Color(0xFFFFB74D)
+                drawLine(ink, Offset(x, edge), Offset(x, top + rowHeight), 2.dp.toPx())
+                val markHeight = minOf(rowHeight / 3, 10.dp.toPx())
+                drawRect(ink, Offset(x, edge), Size((if (anchor.bpm == null) 4.dp else 8.dp).toPx(), markHeight))
+                if (selected == mark.copy(sourceMs = shown)) {
+                    drawCircle(Color.White, 7.dp.toPx(), Offset(x, edge + markHeight / 2), style = Stroke(1.5.dp.toPx()))
+                }
+            }
             val main = clip.source.activeDropMs
             val drops = clip.visibleDrops()
             for (drop in drops.filterNot { it == main } + listOfNotNull(main?.takeIf { it in drops })) {
@@ -1136,6 +1242,10 @@ private fun Lane(
 }
 
 /** A piece's frame in the map: the file, the moment and what it is (a photo's picture is not a video's frame). */
+private data class TimelinePicture(val clip: ProjectClip, val startMs: Long, val planStart: Boolean) {
+    val endMs: Long get() = startMs + clip.durationMs
+}
+
 private fun frameKey(c: ProjectClip): String = "${c.file}@${c.fromMs}:${c.role}"
 
 /** [image] across the rectangle at [left], cropped to fill it: the middle of the picture is what stays. */

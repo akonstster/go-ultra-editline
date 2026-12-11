@@ -1,6 +1,7 @@
 package app.goultra.transfer.ui
 
 import android.app.Application
+import android.os.PowerManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.SystemClock
@@ -26,6 +27,8 @@ import app.goultra.transfer.camera.Multicam
 import app.goultra.transfer.camera.MulticamGroup
 import app.goultra.transfer.camera.MulticamCutaway
 import app.goultra.transfer.camera.CutawayMode
+import app.goultra.transfer.camera.CameraPlan
+import app.goultra.transfer.camera.CameraRole
 import app.goultra.transfer.camera.MulticamSpan
 import app.goultra.transfer.camera.MulticamTake
 import app.goultra.transfer.camera.MulticamSync
@@ -76,22 +79,28 @@ import app.goultra.transfer.camera.positionedText
 import app.goultra.transfer.camera.ProjectClip
 import app.goultra.transfer.camera.ProjectExport
 import app.goultra.transfer.camera.ProjectFrame
+import app.goultra.transfer.camera.SplitBackground
 import app.goultra.transfer.camera.VideoLayers
 import app.goultra.transfer.camera.ProjectVideoOverlay
 import app.goultra.transfer.camera.VideoLayer
 import app.goultra.transfer.camera.layoutAudioSpans
-import app.goultra.transfer.camera.VideoLayout
-import app.goultra.transfer.camera.replaceSection
+import app.goultra.transfer.camera.activeLayoutSections
+import app.goultra.transfer.camera.replaceShotCrop
+import app.goultra.transfer.camera.withVideoLayers
 import app.goultra.transfer.camera.VideoZone
 import app.goultra.transfer.camera.ClipFraming
 import app.goultra.transfer.camera.ProjectPlacement
 import app.goultra.transfer.camera.ProjectSolid
+import app.goultra.transfer.camera.ProjectBranding
 import app.goultra.transfer.camera.ProjectSound
 import app.goultra.transfer.camera.Projects
 import app.goultra.transfer.camera.clipsAdded
 import app.goultra.transfer.camera.filesInProjectOrder
 import app.goultra.transfer.camera.PreviewProxyCache
 import app.goultra.transfer.camera.ProjectMusic
+import app.goultra.transfer.camera.SourceCrop
+import app.goultra.transfer.camera.cropFor
+import app.goultra.transfer.camera.withTempoAnchors
 import app.goultra.transfer.camera.ProjectAudioClip
 import app.goultra.transfer.camera.AudioOverlap
 import app.goultra.transfer.camera.AudioLane
@@ -164,14 +173,18 @@ data class ColorLook(
     val halation: Float = 0f,
     val preset: Int = 0,
     val presetStrength: Float = 1f,
+    val highlights: Float = 0f,
+    val shadows: Float = 0f,
 ) {
-    fun encode() = "$lut,$strength,$exposure,$saturation,$sharpness,$sharpRadius,$film,$warmth,$skin,$grain,$halation,$preset,$presetStrength"
+    fun encode() = "$lut,$strength,$exposure,$saturation,$sharpness,$sharpRadius,$film,$warmth,$skin,$grain,$halation,$preset,$presetStrength,$highlights,$shadows"
+
+    val hasLightAdjustments get() = exposure != 0f || saturation != 1f || highlights != 0f || shadows != 0f
 
     /** Anything for the «Стиль» shader (FilmLook) to do. */
     val hasStyle get() = film != 0f || warmth != 0f || skin != 0f || grain != 0f || halation != 0f || (preset != 0 && presetStrength > 0f)
 
     /** Nothing to change for a file in [iLog] or not. */
-    fun isPlain(iLog: Boolean) = (!iLog || !lut || strength == 0f) && exposure == 0f && saturation == 1f && sharpness == 0f &&
+    fun isPlain(iLog: Boolean) = (!iLog || !lut || strength == 0f) && !hasLightAdjustments && sharpness == 0f &&
         film == 0f && warmth == 0f && skin == 0f && grain == 0f && halation == 0f && (preset == 0 || presetStrength == 0f)
 
     companion object {
@@ -181,12 +194,13 @@ data class ColorLook(
          */
         fun decode(s: String): ColorLook? {
             val p = s.split(',')
-            if (p.size != 4 && p.size != 6 && p.size != 11 && p.size != 13) return null
+            if (p.size !in setOf(4, 6, 11, 13, 15)) return null
             fun f(i: Int, default: Float) = p.getOrNull(i)?.toFloatOrNull() ?: default
             return ColorLook(
                 p[0] == "true", f(1, 1f), f(2, 0f), f(3, 1f), f(4, 0f), f(5, 1f),
-                f(6, 0f), f(7, 0f), if (p.size == 13) f(8, 0f) else 0f, f(9, 0f), f(10, 0f),
+                f(6, 0f), f(7, 0f), if (p.size >= 13) f(8, 0f) else 0f, f(9, 0f), f(10, 0f),
                 p.getOrNull(11)?.toIntOrNull() ?: 0, f(12, 1f),
+                f(13, 0f).coerceIn(-1f, 1f), f(14, 0f).coerceIn(-1f, 1f),
             )
         }
     }
@@ -220,6 +234,21 @@ class CameraController(private val app: Application) {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var activeMediaSaves by mutableStateOf(0)
+    internal val savingMedia: Boolean get() = activeMediaSaves > 0
+
+    private fun launchMediaSave(save: suspend CoroutineScope.() -> Unit): Job = scope.launch {
+        val lock = app.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "goultra:media-save")
+        activeMediaSaves++
+        try {
+            lock.acquire()
+            save()
+        } finally {
+            if (lock.isHeld) lock.release()
+            activeMediaSaves--
+        }
+    }
     private val prefs = app.getSharedPreferences("camera", 0)
 
     var editorOnly by mutableStateOf(prefs.getBoolean("no_camera", false))
@@ -288,6 +317,36 @@ class CameraController(private val app: Application) {
         lookKeys = if (look == null) lookKeys - file.name else lookKeys + (file.name to look.encode())
     }
 
+    internal var fileCrops by mutableStateOf(prefs.all.mapNotNull { (key, value) ->
+        if (!key.startsWith("crop_") || value !is String) null
+        else runCatching { SourceCrop.decode(org.json.JSONObject(value)) }.getOrNull()
+            ?.let { key.removePrefix("crop_") to it }
+    }.toMap())
+        private set
+
+    internal fun saveFileCrop(file: CameraFile, crop: SourceCrop?) {
+        val saved = crop?.takeUnless { it.isFull }
+        val key = "crop_" + file.name
+        prefs.edit().apply { if (saved == null) remove(key) else putString(key, saved.toJson().toString()) }.apply()
+        fileCrops = if (saved == null) fileCrops - file.name else fileCrops + (file.name to saved)
+    }
+
+    internal fun resolvedClipCrops(clip: ProjectClip): ProjectClip {
+        fun ClipFraming.inherit(name: String): ClipFraming = if (crop == null && name in fileCrops)
+            copy(crop = fileCrops[name]) else this
+        fun VideoLayers.resolve(base: Boolean): VideoLayers {
+            val baseFrame = if (base) baseFraming.copy(crop = baseFraming.crop ?: clip.framing.crop).inherit(clip.file) else baseFraming
+            return mapLayers { it.copy(framing = it.framing.inherit(it.file)) }.copy(baseFraming = baseFrame)
+        }
+        return clip.copy(framing = clip.framing.inherit(clip.file),
+            videoLayers = clip.videoLayers?.let { it.resolve(it.layout != null) },
+            overlayStack = clip.overlayStack.map { it.resolve(false) })
+    }
+
+    internal suspend fun cropSourceSize(file: CameraFile): Pair<Int, Int>? =
+        projectFrameInput(file, ProjectFrame())?.takeIf { it.hasSource }?.let { it.sourceWidth to it.sourceHeight }
+            ?: file.width?.takeIf { it > 0 }?.let { w -> file.height?.takeIf { it > 0 }?.let { h -> w to h } }
+
     /**
      * The videos with a colour of their own: name → the colour, encoded. In memory (read once), so the gallery asks it
      * per tile for free, and a tile redraws only when its own video's colour changes.
@@ -333,7 +392,7 @@ class CameraController(private val app: Application) {
             return
         }
         export = ExportProgress(file.name, 0)
-        exportJob = scope.launch {
+        exportJob = launchMediaSave {
             message = try {
                 val name = withContext(Dispatchers.IO) {
                     var n = 1
@@ -2772,7 +2831,7 @@ class CameraController(private val app: Application) {
                 lookKeys[f.name].takeIf { AppPrefs.projectPreviewColour })
         }
         val colour = if (AppPrefs.projectPreviewColour) lookKeys[file.name] else null
-        return previewColourRange(file, clip, "layers-v7|${layers.map { it.pictureOnly().toJson() }}|$inputs|$frame|$background|${clip.framing}|$colour")
+        return previewColourRange(file, clip, "layers-v7|${layers.map { it.pictureOnly().toJson().put("motionOffset", it.motionOffsetMs).put("motionDuration", it.motionDurationMs) }}|$inputs|$frame|$background|${clip.framing}|$colour")
     }
 
     internal fun layersPreviewUri(file: CameraFile, clip: ProjectClip, frame: ProjectFrame, background: Int): String? =
@@ -2788,12 +2847,15 @@ class CameraController(private val app: Application) {
     private fun projectCanvas(clip: ProjectClip, width: Int, height: Int, frame: ProjectFrame, background: Int): ProjectCanvasEffect {
         val layers = clip.videoLayers
         val zones = layers?.zones().orEmpty()
-        val split = layers?.layout != null
+        val split = layers?.layout != null && layers.splitFirstZone == null
+        val projectBackdrop = layers?.splitBackground == SplitBackground.PROJECT
         val solid = clip.file == Multicam.GAP_FILE || ProjectSolid.colour(clip.file) != null
         return ProjectCanvasEffect(width, height, background, stretch = solid,
             framing = if (split) layers.baseFraming else clip.framing, defaultFit = frame.fit,
-            zone = zones.firstOrNull() ?: VideoZone(0f, 0f, 1f, 1f),
-            backgroundOnly = clip.file == Multicam.GAP_FILE, cover = split)
+            zone = zones.firstOrNull().takeIf { split } ?: VideoZone(0f, 0f, 1f, 1f),
+            backgroundOnly = clip.file == Multicam.GAP_FILE || clip.file == ProjectBranding.PADDING ||
+                layers?.splitFirstZone != null && projectBackdrop, cover = split,
+            motion = layers?.takeIf { split && it.hasPanelMotion }, originalFraming = clip.framing, projectBackdrop = projectBackdrop)
     }
 
     @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
@@ -2803,9 +2865,8 @@ class CameraController(private val app: Application) {
         val effects = buildList {
             for (stack in clip.compositingLayers()) {
                 val layerZones = stack.zones()
-                for ((index, layer) in stack.extra.take(stack.extraSlots).withIndex()) {
-                    if (layer == null) continue
-                    val zone = if (stack.layout != null) layerZones[index + 1] else layerZones.first()
+                for ((slot, layer) in stack.pictureLayers()) {
+                    val zone = layerZones[slot]
                     val file = (if (preview) previewFile(layer.file) else projectFile(layer.file)) ?: error(layer.file)
                     val movie = if (file.isOnPhone) {
                         val proxy = if (preview) previewProxyCache.ensure(file) else null
@@ -2821,7 +2882,8 @@ class CameraController(private val app: Application) {
                         val table = if (look.lut && look.strength > 0f && isILog(file)) lut() else null
                         exportEffects(table, look, minOf(file.width ?: height, file.height ?: height)).filterIsInstance<ColorStep>()
                     }
-                    add(VideoLayerEffect(movie, layer, stack, zone, colour, maxOf(width, height)))
+                    add(VideoLayerEffect(movie, layer, stack, zone, colour, maxOf(width, height),
+                        slot))
                 }
             }
         }
@@ -2868,11 +2930,11 @@ class CameraController(private val app: Application) {
         val windows = clips.map { clip ->
             val split = clip.videoLayers?.takeIf { it.layout != null }
             val splitZones = split?.zones().orEmpty()
-            val pictures = List(3) { slot ->
-                val layer = split?.extra?.getOrNull(slot)
+            val pictures = List(4) { slot ->
+                val layer = split?.zoneLayer(slot)
                 val asset = layer?.let { assets[it.file] }
-                if (split != null && layer != null && asset != null && slot < split.extraSlots)
-                    LiveLayerPicture(layer, split, splitZones[slot + 1], asset.movie, asset.colour)
+                if (split != null && layer != null && asset != null && slot < splitZones.size)
+                    LiveLayerPicture(layer, split, splitZones[slot], asset.movie, asset.colour, slot)
                 else null
             } + clip.compositingLayers().filter { it.layout == null }.map { style ->
                 val layer = style.extra.firstOrNull()
@@ -2894,7 +2956,8 @@ class CameraController(private val app: Application) {
             if (still) media.setImageDurationMs(clip.durationMs)
             else media.setClippingConfiguration(androidx.media3.common.MediaItem.ClippingConfiguration.Builder()
                 .setStartPositionMs(clip.fromMs).setEndPositionMs(clip.toMs).build())
-            val effect = canvas.getOrPut(liveBaseGeometry(clip)) { projectCanvas(clip, width, height, frame, background) }
+            val effect = if (clip.videoLayers?.hasPanelMotion == true) projectCanvas(clip, width, height, frame, background)
+                else canvas.getOrPut(liveBaseGeometry(clip)) { projectCanvas(clip, width, height, frame, background) }
             val effects = colours[clip.file].orEmpty() + effect
             val item = androidx.media3.transformer.EditedMediaItem.Builder(media.build()).setRemoveAudio(true)
                 .setDurationUs(if (still) clip.durationMs * 1_000L else clip.toMs * 1_000L)
@@ -3613,13 +3676,14 @@ class CameraController(private val app: Application) {
     /** [look] (with Insta360's [lut] for I-Log) for every colour of a 17³ grid, as 0xRRGGBB. */
     private fun bake(look: ColorLook, lut: CubeLut?): IntArray {
         val n = bakeSize
-        val matrix = if (look.exposure != 0f || look.saturation != 1f) ColorMath.matrix(look.exposure, look.saturation) else null
+        val matrix = if (look.hasLightAdjustments) ColorMath.saturationMatrix(look.saturation) else null
+        val exposure = ColorMath.exposureGain(look.exposure)
         val grade = if (look.hasStyle) Look.grade(Look.of(look.preset), look.presetStrength, look.film, look.warmth, look.skin) else null
         val out = IntArray(n * n * n)
         for (b in 0 until n) for (g in 0 until n) for (r in 0 until n) {
             var c = floatArrayOf(r / (n - 1f), g / (n - 1f), b / (n - 1f))
             if (lut != null) c = lut.apply(c, look.strength)
-            if (matrix != null) c = ColorMath.apply(matrix, c).let { v -> FloatArray(3) { v[it].coerceIn(0f, 1f) } }
+            if (matrix != null) c = ColorMath.light(c, exposure, matrix, look.highlights, look.shadows)
             if (grade != null) c = FilmMath.apply(c, grade)
             fun q(v: Float) = Math.round(v.coerceIn(0f, 1f) * 255f)
             out[r + n * (g + n * b)] = (q(c[0]) shl 16) or (q(c[1]) shl 8) or q(c[2])
@@ -3720,7 +3784,7 @@ class CameraController(private val app: Application) {
             else message = tr("Все выбранные файлы уже в галерее", "All selected files are already in the gallery")
             return
         }
-        downloadJob = scope.launch {
+        downloadJob = launchMediaSave {
             var ok = 0
             var failed = 0
             var skipped = 0
@@ -4110,7 +4174,7 @@ class CameraController(private val app: Application) {
                 val (group, audio) = result
                 val entry = MulticamGroup(id, name.trim(), group, existing?.scenario ?: p.scenario,
                     existing?.dynamics ?: p.dynamics, existing?.customMontage ?: p.customMontage,
-                    existing?.cutawayMode ?: CutawayMode.ACCENTS)
+                    existing?.cutawayMode ?: CutawayMode.ACCENTS, existing?.cameraPlans.orEmpty())
                 val master = existing?.let(current::masterFor)?.takeIf { it.source.uri == audio.uri }?.copy(source = audio)
                     ?: ProjectAudioClip(entry.masterId, audio)
                 val root = if (existing == null) current.copy(baseFile = null, previous = null) else current
@@ -4281,13 +4345,24 @@ class CameraController(private val app: Application) {
             Phrase("Выровнен ракурс", "Aligned camera angle"))
     }
 
-    internal fun editMulticam(change: (Multicam) -> Multicam?) {
+    internal fun editMulticam(action: Phrase = Phrase("Сменён ракурс", "Switched camera angle"),
+                              change: (Multicam) -> Multicam?) {
         val p = seenProject ?: return
         val entry = p.group(editingMulticamId) ?: return
         val group = entry.montage
         val updated = change(group) ?: return
-        saveProject(p.withGroup(entry.copy(montage = updated)),
-            Phrase("Сменён ракурс", "Switched camera angle"))
+        saveProject(p.withGroup(entry.copy(montage = updated)), action)
+    }
+
+    internal fun canJoinMulticamShots(left: Multicam.Shot, right: Multicam.Shot): Boolean {
+        val project = seenProject ?: return false
+        val entry = project.group(editingMulticamId) ?: return false
+        val card = project.clips.firstOrNull { it.file == entry.file } ?: return false
+        val edge = right.start
+        if (card.activeLayoutSections().any { it.fromMs == edge || it.untilMs == edge }) return false
+        val firstCrop = card.shotCrops.cropFor(left.file, left.start, left.end)?.crop
+        val secondCrop = card.shotCrops.cropFor(right.file, right.start, right.end)?.crop
+        return firstCrop == secondCrop
     }
 
     internal fun resolveMulticamAlignment(id: String, keepWhole: Boolean, spans: List<MulticamSpan>? = null) {
@@ -4342,12 +4417,15 @@ class CameraController(private val app: Application) {
         return true
     }
 
-    internal fun moveMulticamCutaway(cut: MulticamCutaway, sourceMs: Long) {
-        val project = seenProject ?: return
-        val entry = project.group(editingMulticamId) ?: return
-        val master = project.masterFor(entry) ?: return
-        val group = entry.montage.moveCutaway(cut, sourceMs, master.fromMs, master.sourceEndMs)
-        saveMulticamCutaway(project, entry, group, Phrase("Перемещена перебивка", "Moved cutaway"))
+    internal fun applyMulticamCutawayDrag(cut: MulticamCutaway, edited: MulticamCutaway): Boolean {
+        val project = seenProject ?: return false
+        val entry = project.group(editingMulticamId) ?: return false
+        val master = project.masterFor(entry) ?: return false
+        if (edited == cut) return false
+        val group = entry.montage.applyCutawayDrag(cut, edited, master.fromMs, master.sourceEndMs) ?: return false
+        val action = if (cut.lengthMs == edited.lengthMs) Phrase("Перемещена перебивка", "Moved cutaway")
+            else Phrase("Изменены границы перебивки", "Trimmed cutaway")
+        return saveMulticamCutaway(project, entry, group, action)
     }
 
     internal fun trimMulticamCutaway(cut: MulticamCutaway, source: LongRange): Boolean {
@@ -4526,7 +4604,7 @@ class CameraController(private val app: Application) {
     }
 
     private fun writeProject(p: Project): Project {
-        val ready = p.withMulticamAudio()
+        val ready = ProjectBranding.arrange(p.withMulticamAudio())
         projectStore.save(ready)
         reloadProjects()
         return ready
@@ -4543,7 +4621,8 @@ class CameraController(private val app: Application) {
         snapshot.pieces?.let { writePieces(it.name, it.encoded) }
         to.add(ProjectSnapshot(current, currentPieces, snapshot.action))
         montageNote = null
-        writeProject(snapshot.project)
+        writeProject(snapshot.project.copy(endingOffered = current.endingOffered || snapshot.project.endingOffered,
+            workInMs = current.workInMs, workOutMs = current.workOutMs))
     }
 
     var selectedAudioId by mutableStateOf<String?>(null)
@@ -4590,7 +4669,7 @@ class CameraController(private val app: Application) {
         val audioUris = sources.mapTo(hashSetOf()) { it.uri }
         val names = p.clips.mapTo(hashSetOf()) { it.file }
         p.clips.flatMap { clip ->
-            clip.videoLayers?.visibleLayers().orEmpty() + clip.videoLayoutSections.flatMap { it.layers.visibleLayers() }
+            clip.videoLayers?.visibleLayers().orEmpty() + clip.activeLayoutSections().flatMap { it.layers.visibleLayers() }
         }.mapTo(names) { it.file }
         p.videoOverlays.mapTo(names) { it.source.file }
         for (group in p.multicamGroups) {
@@ -4674,6 +4753,18 @@ class CameraController(private val app: Application) {
         if (next != p) saveProject(next, Phrase("Изменены настройки монтажа", "Changed montage settings"))
     }
 
+    internal fun setCameraPlan(groupId: String, camera: Int, plan: CameraPlan) {
+        val project = seenProject ?: return
+        val group = project.group(groupId) ?: return
+        if (group.montage.takes.none { !it.cutaway && it.camera == camera }) return
+        val plans = group.cameraPlans.mapValues { (id, value) ->
+            if (id != camera && plan.role == CameraRole.PRIMARY && value.role == CameraRole.PRIMARY)
+                value.copy(role = CameraRole.AUTO) else value
+        } + (camera to plan)
+        val next = project.withGroup(group.copy(cameraPlans = plans))
+        if (next != project) saveProject(next, Phrase("Изменены роли камер", "Changed camera roles"))
+    }
+
     internal fun setCutawayMode(groupId: String, mode: CutawayMode) {
         val project = seenProject ?: return
         val group = project.group(groupId) ?: return
@@ -4697,7 +4788,8 @@ class CameraController(private val app: Application) {
      * file or cutaways is left alone: that is the base mode's own montage, a separate step.
      */
     fun autoMontage(groupId: String? = null) {
-        val open = seenProject ?: return
+        val current = seenProject ?: return
+        val open = if (groupId == null) current.copy(clips = current.clips.filterNot(ProjectBranding::isSpecial)) else current
         if (montageRunning) return
         if (groupId != null) {
             val entry = open.group(groupId) ?: return
@@ -4728,7 +4820,9 @@ class CameraController(private val app: Application) {
             val updated = multicam.autoSwitch(slots,
                 alternateOften = entry.scenario != Scenario.CUSTOM || entry.customMontage.alternateOften,
                 cutawayMode = entry.cutawayMode,
-                drops = if (usesAnalysis) (source.drops + listOfNotNull(source.activeDropMs)).toSet() else emptySet())
+                drops = if (usesAnalysis || entry.cameraPlans.values.any { it.role == CameraRole.ACCENT })
+                    (source.drops + listOfNotNull(source.activeDropMs)).toSet() else emptySet(),
+                cameraPlans = entry.cameraPlans)
             saveProject(open.withGroup(entry.copy(montage = updated)),
                 Phrase("Выполнен автомонтаж", "Ran auto montage"))
             val unfilled = updated.unfilledVideoMs(master.fromMs, master.sourceEndMs, manualOnly = false)
@@ -4774,7 +4868,8 @@ class CameraController(private val app: Application) {
         }
         montageRunning = true
         montageNote = null
-        val before = open.clips
+        val before = current.clips
+        val ending = before.filter(ProjectBranding::isEnding)
         scope.launch {
             try {
                 var project = open.copy(clips = base)
@@ -4824,7 +4919,7 @@ class CameraController(private val app: Application) {
                     montageNote = Phrase("Не из чего собирать — проверьте куски проекта", "Nothing to cut — check the project's clips")
                     return@launch
                 }
-                val next = current.copy(clips = project.clips).autoMontaged(result.clips)
+                val next = current.copy(clips = project.clips + ending).autoMontaged(result.clips)
                 if (next == project) {
                     montageNote = Phrase(
                         "Содержимое и порядок не изменятся — добавьте другие файлы или музыку",
@@ -4912,8 +5007,52 @@ class CameraController(private val app: Application) {
     }
 
     /** The file a clip refers to: the camera's list, the phone's copies, or a file added to the gallery. */
+    internal fun ensureProjectEnding(project: Project) {
+        val current = projects.firstOrNull { it.id == project.id } ?: return
+        val updated = ProjectBranding.addEnding(current)
+        if (updated != current) saveProject(updated, Phrase("Добавлена финальная заставка", "Added ending card"))
+    }
+
+    internal fun addProjectEnding(projectId: String, file: CameraFile? = null) {
+        if (file == null) {
+            val current = projects.firstOrNull { it.id == projectId } ?: return
+            saveProject(ProjectBranding.setEnding(current), Phrase("Добавлена финальная заставка", "Added ending card"))
+            return
+        }
+        scope.launch {
+            val length = videoDurationMs(file.copy(durationSec = null)) ?: file.durationSec?.times(1_000L)
+            if (length == null || length <= 0L) {
+                message = tr("Не удалось открыть видео", "Could not open the video")
+                return@launch
+            }
+            val current = projects.firstOrNull { it.id == projectId } ?: return@launch
+            saveProject(ProjectBranding.setEnding(current, ProjectClip(file.name, 0, length, customEnding = true)),
+                Phrase("Добавлена финальная заставка", "Added ending card"))
+        }
+    }
+
+    @Synchronized
+    private fun endingFile(): CameraFile {
+        val name = ProjectBranding.ENDING
+        val media = File(app.filesDir, "editline-ending-v2.mp4")
+        if (!media.isFile) {
+            val tmp = File.createTempFile("editline-", ".mp4", app.filesDir)
+            try {
+                app.resources.openRawResource(R.raw.editline_outro)
+                    .use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                check(tmp.renameTo(media))
+            } finally {
+                tmp.delete()
+            }
+        }
+        return CameraFile("/internal/$name", media.length(), 2, 1080, 1080, 30, null,
+            localUri = android.net.Uri.fromFile(media).toString())
+    }
+
     fun projectFile(name: String): CameraFile? =
-        ProjectSolid.colour(name)?.let { solidFile(name, it) }
+        (if (name == ProjectBranding.ENDING) endingFile() else null)
+            ?: ProjectSolid.colour(name)?.let { solidFile(name, it) }
+            ?: (if (name == ProjectBranding.PADDING) solidFile(name, seenProject?.backgroundColour ?: 0xff000000.toInt()) else null)
             ?: (if (name == Multicam.GAP_FILE || MulticamGroup.isCard(name)) multicamGap()
                 else files.firstOrNull { it.name == name } ?: localFiles.firstOrNull { it.name == name })
                 ?.also { if (!it.isOnPhone) seenFiles[name] = it }
@@ -4938,14 +5077,20 @@ class CameraController(private val app: Application) {
             localUri = android.net.Uri.fromFile(image).toString())
     }
 
-    internal fun setProjectFrame(frame: ProjectFrame, colour: Int, projectId: String? = seenProject?.id) {
+    internal fun setProjectWorkArea(projectId: String, start: Long?, end: Long?) {
+        val project = projects.firstOrNull { it.id == projectId } ?: return
+        val next = project.copy(workInMs = start, workOutMs = end)
+        if (next != project) writeProject(next)
+    }
+
+    internal fun setProjectFrame(frame: ProjectFrame, colour: Int, watermark: Boolean, projectId: String? = seenProject?.id) {
         val project = projects.firstOrNull { it.id == projectId } ?: return
         val source = project.frame
         val settings = frame.copy(sourceWidth = source.sourceWidth, sourceHeight = source.sourceHeight,
             sourceBitrate = source.sourceBitrate, sourceFile = source.sourceFile)
-        val action = if (settings == source) Phrase("Изменён фон проекта", "Changed project background")
+        val action = if (settings == source && watermark == project.exportWatermark) Phrase("Изменён фон проекта", "Changed project background")
             else Phrase("Настройки проекта", "Project settings")
-        saveProject(project.copy(frame = settings, backgroundColour = colour), action)
+        saveProject(project.copy(frame = settings, backgroundColour = colour, exportWatermark = watermark), action)
     }
 
     internal fun setClipFraming(index: Int, expected: ProjectClip, framing: ClipFraming) {
@@ -4955,12 +5100,20 @@ class CameraController(private val app: Application) {
         saveProject(project.copy(clips = clips).editedByHand(), Phrase("Кадрирование", "Framing"))
     }
 
+    internal fun setShotCrop(index: Int, expected: ProjectClip, shot: Multicam.Shot, crop: SourceCrop?) {
+        val project = seenProject ?: return
+        if (project.clips.getOrNull(index) != expected) return
+        val next = expected.shotCrops.replaceShotCrop(shot, crop)
+        if (next == expected.shotCrops) return
+        val clips = project.clips.toMutableList().apply { set(index, expected.copy(shotCrops = next)) }
+        saveProject(project.copy(clips = clips).editedByHand(), Phrase("Кроп плана", "Shot crop"))
+    }
+
     internal fun setVideoLayers(index: Int, expected: ProjectClip, layers: VideoLayers?, section: LongRange? = null) {
         val project = seenProject ?: return
         val clip = project.clips.getOrNull(index) ?: return
         if (clip != expected) return
-        val next = if (section == null) clip.copy(videoLayers = layers?.takeUnless { it.layout == VideoLayout.FULL })
-            else clip.copy(videoLayoutSections = clip.videoLayoutSections.replaceSection(section.first, section.last + 1, layers))
+        val next = clip.withVideoLayers(layers, section)
         if (clip == next) return
         val clips = project.clips.toMutableList().apply { set(index, next) }
         saveProject(project.copy(clips = clips).editedByHand(), Phrase("Изменена композиция кадра", "Edited video composition"))
@@ -5221,6 +5374,12 @@ class CameraController(private val app: Application) {
         return true
     }
 
+    internal fun deleteTempoAnchor(clipId: String, at: Long): Boolean =
+        editProjectAudioSource(clipId, Phrase("Удалена опора темпа", "Deleted tempo anchor")) { music ->
+            if (music.tempoAnchors.none { it.atMs == at }) music
+            else music.withTempoAnchors(music.tempoAnchors.filterNot { it.atMs == at })
+        }
+
     fun setProjectClickVolume(value: Double) {
         val p = seenProject ?: return
         saveProject(p.copy(clickVolume = value.coerceIn(0.0, 1.0)), Phrase("Изменена громкость клика", "Changed click volume"))
@@ -5256,6 +5415,7 @@ class CameraController(private val app: Application) {
         val p = seenProject ?: return
         val clip = p.audioClips.firstOrNull { it.id == clipId } ?: return
         val music = clip.source
+        if (music.tempoAnchors.isNotEmpty()) return
         val length = music.lengthMs.coerceAtLeast(music.beats.lastOrNull() ?: 0L)
         val next = change(music.beats, length)
         if (next.isEmpty() || next == music.beats) return
@@ -5311,7 +5471,13 @@ class CameraController(private val app: Application) {
         analyseMusic(source, mode, project.id)
     }
 
-    private fun analyseMusic(music: ProjectMusic, mode: AudioAnalysisMode, projectId: String?) {
+    fun reanalyseProjectTempo(clipId: String, deep: Boolean) {
+        val project = seenProject ?: return
+        val source = project.audioClips.firstOrNull { it.id == clipId }?.source ?: return
+        analyseMusic(source, source.analysisMode, project.id, deep)
+    }
+
+    private fun analyseMusic(music: ProjectMusic, mode: AudioAnalysisMode, projectId: String?, tempoOnly: Boolean? = null) {
         if (music.uri in musicAnalysing) return
         val replacing = projectId != null
         if (!replacing && music.uri in musicFailed) return
@@ -5332,7 +5498,9 @@ class CameraController(private val app: Application) {
         scope.launch {
             try {
                 val found = withContext(Dispatchers.IO) {
-                    runCatching { TrackAudio.analyse(app, uri, mode) { if (stage != null) stage.value = it } }
+                    runCatching { TrackAudio.analyse(app, uri, mode, tempoOnly ?: music.deepTempo, tempoOnly != null) {
+                        if (stage != null) stage.value = it
+                    } }
                         .onFailure { log("музыка ${music.name}: ${it.message}") }
                         .getOrNull()
                 }
@@ -5359,6 +5527,19 @@ class CameraController(private val app: Application) {
                 if (replacing) {
                     val target = projects.firstOrNull { it.id == projectId } ?: return@launch
                     val current = target.audioClips.firstOrNull { it.source.uri == music.uri }?.source ?: return@launch
+                    if (tempoOnly != null) {
+                        if (found.beats.isNotEmpty()) {
+                            val updated = current.copy(beats = found.beats, tempoBase = null, gridEdited = false,
+                                lengthMs = current.lengthMs.takeIf { it > 0L } ?: found.lengthMs,
+                                gridVersion = BeatGrid.ANALYSIS_VERSION, gridConfidence = found.confidence, deepTempo = tempoOnly)
+                                .withTempoAnchors(current.tempoAnchors)
+                            saveProject(target.copy(audioClips = target.audioClips.map { clip ->
+                                if (clip.source.uri == music.uri) clip.copy(source = updated) else clip
+                            }), Phrase("Повторно проанализирован темп", "Reanalysed tempo"))
+                            message = tr("Анализ темпа завершён", "Tempo analysis complete")
+                        } else message = tr("Не удалось найти бит", "No beat found")
+                        return@launch
+                    }
                     if (current.drops != music.drops || current.activeDropMs != music.activeDropMs ||
                         current.dropsEdited != music.dropsEdited || current.analysisMode != music.analysisMode
                     ) {
@@ -5377,7 +5558,8 @@ class CameraController(private val app: Application) {
                         dropVersion = AudioAccents.VERSION,
                         analysisMode = mode,
                         detectedMode = found.detectedMode,
-                    )
+                        tempoBase = if (current.gridEdited) current.tempoBase else null,
+                    ).withTempoAnchors(current.tempoAnchors)
                     saveProject(
                         target.copy(audioClips = target.audioClips.map { clip ->
                             if (clip.source.uri == music.uri) clip.copy(source = updated) else clip
@@ -5406,7 +5588,8 @@ class CameraController(private val app: Application) {
                         dropVersion = if (newDrops) AudioAccents.VERSION else m.dropVersion,
                         gridConfidence = if (newGrid) found.confidence else m.gridConfidence,
                         detectedMode = if (newDrops) found.detectedMode else m.detectedMode,
-                    ))
+                        tempoBase = if (newGrid) null else m.tempoBase,
+                    ).withTempoAnchors(m.tempoAnchors))
                 })
                 for (history in projectHistory.values) {
                     for (i in history.undo.indices) {
@@ -5432,13 +5615,13 @@ class CameraController(private val app: Application) {
     private val audioRenderLock = kotlinx.coroutines.sync.Mutex()
 
     private suspend fun renderProjectAudio(clips: List<ProjectAudioClip>, lengthMs: Long, overlays: VideoOverlayAudioSources,
-                                           musicGain: Float, videoGain: Float): String =
+                                           musicGain: Float, videoGain: Float, timelineFromMs: Long = 0L): String =
         audioRenderLock.withLock {
             withContext(Dispatchers.IO) {
                 val dir = File(app.cacheDir, "project-audio").apply { mkdirs() }
                 val info = audioRenderClips(clips)
                 val digest = java.security.MessageDigest.getInstance("SHA-256")
-                digest.update("pcm7:$lengthMs:$musicGain:$videoGain:${info.size}".toByteArray())
+                digest.update("pcm8:$timelineFromMs:$lengthMs:$musicGain:$videoGain:${info.size}".toByteArray())
                 for (clip in info + audioRenderClips(overlays.clips)) {
                     digest.update(clip.uri.toByteArray())
                     digest.update(0.toByte())
@@ -5453,7 +5636,7 @@ class CameraController(private val app: Application) {
                     try {
                         val job = coroutineContext[Job]
                         ProjectSound.renderLane(clips, lengthMs, { uri -> openProjectMixAudio(uri, overlays.cameras[uri]) },
-                            temporary, overlays.clips, musicGain, videoGain) { job?.isActive == false }
+                            temporary, overlays.clips, musicGain, videoGain, timelineFromMs) { job?.isActive == false }
                         coroutineContext.ensureActive()
                         check(temporary.renameTo(ready))
                     } finally {
@@ -5734,7 +5917,7 @@ class CameraController(private val app: Application) {
         val wantedUs = pieces.sumOf { (it.endMs ?: it.startMs) - it.startMs } * 1000
         // Progress in bytes, as for downloads: the share of the file the pieces make up.
         val estimate = file.size?.let { size -> file.durationSec?.takeIf { it > 0 }?.let { size * wantedUs / (it * 1_000_000L) } } ?: 0L
-        downloadJob = scope.launch {
+        downloadJob = launchMediaSave {
             val startedAt = System.currentTimeMillis()
             var reportedAt = 0L
             download = DownloadProgress(name, 1, 1, 0, estimate, 0)
@@ -5839,13 +6022,14 @@ class CameraController(private val app: Application) {
      * phone for the original). Without [sound] the sound is left out — less work: no sound to cut, join or encode; the
      * whole video as shot then becomes a copy without it (no re-encoding either).
      */
-    fun save(file: CameraFile, pieces: List<Highlight>?, look: ColorLook?, iLog: Boolean, name: String, direct: Boolean, sound: Boolean) {
+    fun save(file: CameraFile, pieces: List<Highlight>?, look: ColorLook?, iLog: Boolean, name: String, direct: Boolean, sound: Boolean,
+             crop: SourceCrop? = null) {
         // The whole video as one piece, to its end (a little past the listed seconds: the copy stops at the end).
         val whole = listOf(Highlight(0, ((file.durationSec ?: 86_400) + 1) * 1000L))
         when {
-            look == null && pieces == null && sound -> downloadOne(file)
-            look == null -> saveClip(file, pieces ?: whole, name, sound)
-            else -> exportWithColor(file, look, iLog, pieces, name, direct, sound)
+            look == null && crop == null && pieces == null && sound -> downloadOne(file)
+            look == null && crop == null -> saveClip(file, pieces ?: whole, name, sound)
+            else -> exportWithColor(file, look, iLog, pieces, name, direct, sound, crop)
         }
     }
 
@@ -5859,14 +6043,15 @@ class CameraController(private val app: Application) {
      * the gallery. The Insta360 data at the file's end (marks) isn't carried over. One at a time; «Стоп» cancels.
      */
     @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
-    fun exportWithColor(file: CameraFile, look: ColorLook, iLog: Boolean, pieces: List<Highlight>?, name: String, direct: Boolean, sound: Boolean = true) {
+    fun exportWithColor(file: CameraFile, look: ColorLook?, iLog: Boolean, pieces: List<Highlight>?, name: String,
+                        direct: Boolean, sound: Boolean = true, crop: SourceCrop? = null) {
         if (exportJob?.isActive == true || isDownloading) return
         if (file.localUri == null && conn != ConnState.Connected) {
             message = tr("Чтобы сохранить файл с камеры, подключитесь", "Connect to save a file from the camera")
             return
         }
         export = ExportProgress(name, 0)
-        exportJob = scope.launch {
+        exportJob = launchMediaSave {
             val tmp = java.io.File(app.cacheDir, "export.mp4")
             val soundTmp = java.io.File(app.cacheDir, "export.aac")
             val startedAt = System.currentTimeMillis()
@@ -5894,8 +6079,10 @@ class CameraController(private val app: Application) {
                 }?.takeIf { it >= 1.5f }?.coerceAtMost(30f)
                 if (camera != null) CameraService.start(app)
                 val uri = local ?: previewUrlOf(file)
-                val table = if (iLog && look.lut && look.strength > 0f) lut() else null
-                val effects = exportEffects(table, look, source.lines)
+                val table = if (iLog && look?.lut == true && look.strength > 0f) lut() else null
+                val effects = look?.let { exportEffects(table, it, source.lines) }.orEmpty() + listOfNotNull(
+                    crop?.let { androidx.media3.effect.Crop(it.left * 2f - 1f, it.right * 2f - 1f,
+                        1f - it.bottom * 2f, 1f - it.top * 2f) })
                 // Pieces end where the video does (a piece past it would get sound without picture).
                 val parts = pieces?.let { Highlights.joinTouching(it) }?.let { ps ->
                     if (source.durationMs <= 0) ps
@@ -5980,7 +6167,9 @@ class CameraController(private val app: Application) {
     // ---------- a project into one video ----------
 
     /** The pieces of [p] whose file can't be read now: not on the list, or on the camera while it is away. */
-    fun projectUnreachable(p: Project): Int = p.renderedClips().count { c ->
+    fun projectUnreachable(p: Project): Int = projectUnreachable(p.renderedClips())
+
+    internal fun projectUnreachable(clips: List<ProjectClip>): Int = clips.count { c ->
         (listOf(c.file) + c.compositingLayers().flatMap { it.visibleLayers() }.map { it.file }).any { name ->
             val f = projectFile(name)
             f == null || (!f.isOnPhone && (conn != ConnState.Connected || name in missingFiles))
@@ -6018,9 +6207,11 @@ class CameraController(private val app: Application) {
                 if (factor >= 1f) androidx.media3.common.C.TIME_END_OF_SOURCE else samplePosition
         })
 
-    /** The project's file name in the gallery: its own name, then …2, …3 if taken. */
+    /** Include the export time in the file name so recent renders are easy to find. */
     private suspend fun projectSaveName(p: Project): String {
-        val stem = ProjectExport.fileStem(p.name)
+        val timestamp = java.time.LocalDateTime.now().format(
+            java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", java.util.Locale.ROOT))
+        val stem = "${ProjectExport.fileStem(p.name)}_$timestamp"
         var n = 1
         while (nameTaken(stem + (if (n > 1) "$n" else "") + ".mp4")) n++
         return stem + (if (n > 1) "$n" else "") + ".mp4"
@@ -6041,29 +6232,30 @@ class CameraController(private val app: Application) {
             tr("Не удалось сохранить проект", "Couldn't save the project") + (e.message?.let { ": $it" } ?: "")
         }
 
-    internal fun exportProject(p: Project, precise: Boolean, sound: Boolean, subtitles: Boolean) {
-        startProjectExport(ProjectExport.withSubtitles(p, subtitles), precise, sound, retried = false)
+    internal fun exportProject(p: Project, precise: Boolean, sound: Boolean, subtitles: Boolean, range: LongRange? = null) {
+        startProjectExport(ProjectExport.withSubtitles(p, subtitles), precise, sound, retried = false, range = range)
     }
 
-    private fun startProjectExport(p: Project, precise: Boolean, sound: Boolean, retried: Boolean) {
+    private fun startProjectExport(p: Project, precise: Boolean, sound: Boolean, retried: Boolean, range: LongRange? = null) {
         if (isDownloading || exportJob?.isActive == true || batchJob?.isActive == true) return
-        val clips = ProjectExport.withBackgroundTail(p.renderedClips(), p.audioEndMs)
+        val full = ProjectExport.withBackgroundTail(p.renderedClips().map(::resolvedClipCrops), p.audioEndMs)
+        val clips = ProjectExport.inRange(full, range)
         if (clips.isEmpty()) return
-        val away = projectUnreachable(p)
+        val away = projectUnreachable(clips)
         if (away > 0) {
             message = tr("Не сохранить: %s кусков без файла — подключите камеру", "Can't save: %s clips without their file — connect the camera").format(away)
             return
         }
         val files = clips.flatMap { listOf(it.file) + it.compositingLayers().flatMap { it.visibleLayers() }.map { layer -> layer.file } }
             .distinct().associateWith { name ->
-            if (name == Multicam.GAP_FILE) solidFile(name, p.backgroundColour) else projectFile(name)!!
+            if (name == Multicam.GAP_FILE || name == ProjectBranding.PADDING) solidFile(name, p.backgroundColour) else projectFile(name)!!
         }
         // The battery read fresh: if the camera goes during the save, its level tells whether it ran flat.
         if (files.values.any { !it.isOnPhone }) refreshSettings()
-        val captions = p.positionedText()
-        if (p.multicamGroups.isEmpty() && captions.isEmpty() && p.backgroundColour == 0xff000000.toInt() &&
+        val captions = ProjectExport.textInRange(p.positionedText(), range)
+        if (range == null && p.multicamGroups.isEmpty() && captions.isEmpty() && p.backgroundColour == 0xff000000.toInt() &&
             !precise && !ProjectExport.requiresFraming(p.frame, clips) && ProjectExport.canCopy(clips)) copyProject(p, files, sound, retried)
-        else encodeProject(p, clips, files, sound, retried, captions)
+        else encodeProject(p, clips, files, sound, retried, captions, full, range)
     }
 
     /**
@@ -6071,7 +6263,8 @@ class CameraController(private val app: Application) {
      * after it wakes): instead of a bare read error, the save waits for the link to come back and starts once more.
      * True when it took that on — the caller then says so rather than reporting a failure.
      */
-    private fun retryWhenBack(p: Project, precise: Boolean, sound: Boolean, retried: Boolean, fromCamera: Boolean, error: Exception): Boolean {
+    private fun retryWhenBack(p: Project, precise: Boolean, sound: Boolean, retried: Boolean, fromCamera: Boolean, error: Exception,
+                              range: LongRange? = null): Boolean {
         val readFailed = error is java.io.IOException || error.cause is java.io.IOException
         if (!fromCamera || retried || (conn == ConnState.Connected && !readFailed)) return false
         // Low and not charging when last read: it ran out — nothing to wait for.
@@ -6094,7 +6287,7 @@ class CameraController(private val app: Application) {
             }
             delay(2_000)
             // The project as it was when Save was pressed: edits made since belong to the next save.
-            startProjectExport(p, precise, sound, retried = true)
+            startProjectExport(p, precise, sound, retried = true, range = range)
         }
         return true
     }
@@ -6109,7 +6302,7 @@ class CameraController(private val app: Application) {
             f.size?.let { size -> f.durationSec?.takeIf { it > 0 }?.let { size * c.durationMs / (it * 1000L) } } ?: 0L
         }
         val fromCamera = files.values.any { !it.isOnPhone }
-        downloadJob = scope.launch {
+        downloadJob = launchMediaSave {
             val name = projectSaveName(p)
             download = DownloadProgress(name, 1, 1, 0, estimate, 0)
             try {
@@ -6150,7 +6343,7 @@ class CameraController(private val app: Application) {
                         }
                     }
                     if (!mixAudio) {
-                        Downloader.saveClip(app, name, System.currentTimeMillis()) { fd ->
+                        Downloader.saveProjectClip(app, name) { fd ->
                             lengthUs = ClipMaker.joinAll(sources, fd, sound, progress).lengthUs
                         }
                     } else {
@@ -6178,7 +6371,7 @@ class CameraController(private val app: Application) {
                             ::openProjectAudio,
                             soundTmp,
                         ) { job?.isActive == false }
-                        Downloader.saveClip(app, name, System.currentTimeMillis()) { fd -> ClipAudio.mux(videoTmp, mixed, fd) }
+                        Downloader.saveProjectClip(app, name) { fd -> ClipAudio.mux(videoTmp, mixed, fd) }
                     }
                 }
                 } finally {
@@ -6228,9 +6421,9 @@ class CameraController(private val app: Application) {
      */
     @androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
     private fun encodeProject(p: Project, clips: List<ProjectClip>, files: Map<String, CameraFile>, sound: Boolean, retried: Boolean,
-                              captions: List<PositionedText>) {
+                              captions: List<PositionedText>, full: List<ProjectClip>, range: LongRange?) {
         val fromCamera = files.values.any { !it.isOnPhone }
-        exportJob = scope.launch {
+        exportJob = launchMediaSave {
             val name = projectSaveName(p)
             export = ExportProgress(name, 0)
             val tmp = java.io.File(app.cacheDir, "export.mp4")
@@ -6240,7 +6433,7 @@ class CameraController(private val app: Application) {
                 if (fromCamera) CameraService.start(app)
                 fun uriOf(f: CameraFile) = f.localUri ?: previewUrlOf(f)
                 // The look of the copy is the first video's: its codec, its bitrate, its frame.
-                val firstVideo = clips.firstOrNull { it.role != ProjectClip.Role.STILL }?.let { files.getValue(it.file) }
+                val firstVideo = clips.firstOrNull { it.role != ProjectClip.Role.STILL && !ProjectBranding.isGenerated(it.file) }?.let { files.getValue(it.file) }
                 val input = firstVideo?.let { f ->
                     withContext(Dispatchers.IO) {
                         val index = if (f.localUri == null) session.indexSource(f) else null
@@ -6263,11 +6456,11 @@ class CameraController(private val app: Application) {
                 }
                 // The music plays under the picture, and the video's own sound stays at its own slider's level:
                 // media3 mixes the sequences' sound, each item with a gain of its own.
-                val overlays = if (sound) overlayAudioSources(p, clips) else VideoOverlayAudioSources()
+                val overlays = if (sound) overlayAudioSources(p, full) else VideoOverlayAudioSources()
                 val music = sound && (p.audioClips.isNotEmpty() || overlays.clips.any { it.volume > 0.0 })
                 val keepOriginalSound = sound && clips.any { it.sourceSoundGain > 0 && it.role != ProjectClip.Role.STILL }
                 val items = clips.map { c ->
-                    val level = p.videoVolume * c.sourceSoundGain
+                    val level = if (c.file == ProjectBranding.ENDING) 1.0 else p.videoVolume * c.sourceSoundGain
                     val under = if (sound && level < 1.0) listOf(gain(level.toFloat())) else emptyList()
                     val f = files.getValue(c.file)
                     val effects = colours[f.name].orEmpty()
@@ -6310,7 +6503,8 @@ class CameraController(private val app: Application) {
                 val lengthMs = clips.sumOf { it.durationMs }
                 if (music && lengthMs > 0L) {
                     val media = androidx.media3.common.MediaItem.Builder()
-                        .setUri(renderProjectAudio(p.audioClips, lengthMs, overlays, p.musicVolume.toFloat(), p.videoVolume.toFloat()))
+                        .setUri(renderProjectAudio(p.audioClips, lengthMs, overlays,
+                            p.musicVolume.toFloat(), p.videoVolume.toFloat(), range?.first ?: 0L))
                         .build()
                     val track = androidx.media3.transformer.EditedMediaItem.Builder(media)
                         .setRemoveVideo(true)
@@ -6321,13 +6515,18 @@ class CameraController(private val app: Application) {
                         .build()
                 }
                 val composition = androidx.media3.transformer.Composition.Builder(sequences)
-                    .setEffects(androidx.media3.transformer.Effects(emptyList(),
-                        if (captions.isEmpty()) emptyList() else listOf(captionEffect(app.assets, captions))))
+                    .setEffects(androidx.media3.transformer.Effects(emptyList(), buildList {
+                        if (captions.isNotEmpty() || p.exportWatermark) {
+                            val watermark = if (p.exportWatermark) app.getDrawable(R.drawable.editline_mark) else null
+                            val watermarkUntil = clips.takeWhile { it.file != ProjectBranding.ENDING }.sumOf { it.durationMs }
+                            add(captionEffect(app.assets, captions, watermark, watermarkUntil))
+                        }
+                    }))
                     .build()
                 tmp.delete()
                 runComposition(composition, tmp, source, null, camera) { export = ExportProgress(name, it) }
                 val uri = withContext(Dispatchers.IO) {
-                    Downloader.saveClip(app, name, System.currentTimeMillis()) { fd ->
+                    Downloader.saveProjectClip(app, name) { fd ->
                         java.io.FileInputStream(tmp).use { input -> java.io.FileOutputStream(fd).use { input.copyTo(it, 1 shl 20) } }
                     }
                 }
@@ -6347,7 +6546,7 @@ class CameraController(private val app: Application) {
                         "cause=${e.cause?.javaClass?.name ?: "нет"}: ${e.cause?.message ?: ""}\n" +
                         e.stackTraceToString().take(4000),
                 )
-                lastResult = if (retryWhenBack(p, true, sound, retried, fromCamera, e)) {
+                lastResult = if (retryWhenBack(p, true, sound, retried, fromCamera, e, range)) {
                     tr("Связь с камерой прервалась — сохраню заново, когда она вернётся", "The camera's link dropped — saving again once it is back")
                 } else {
                     projectFailure(e, fromCamera)

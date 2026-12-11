@@ -316,6 +316,7 @@ internal val TEXT_ZH: Map<String, String> = mapOf(
     "Serial number" to "序列号",
     "Set up the camera again" to "重新设置相机",
     "Settings" to "设置",
+    "Help" to "帮助",
     "Several cameras nearby. Pick yours — its name is on its screen and box:" to "附近有多台相机。选你的 — 名字在它屏幕上：",
     "Share" to "分享",
     "Sharpness" to "锐度",

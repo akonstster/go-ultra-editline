@@ -8,6 +8,21 @@ import org.junit.Test
 
 class ProjectExportTest {
     @Test
+    fun `work range slices the video and layer at source time and persists separately`() {
+        val style = VideoLayers(extra = listOf(VideoLayer("overlay.mp4", 125)),
+            entrance = VideoTransition(VideoTransitionMode.FADE, 700)).withMotion(1_500)
+        val a = ProjectClip("a.mp4", 1_000, 2_500, overlayStack = listOf(style))
+        val b = ProjectClip("b.mp4", 300, 1_300)
+        val p = Project("p", "Work", clips = listOf(a, b), workInMs = 500, workOutMs = 1_800)
+        val restored = checkNotNull(Project.decode(Project.encode(p)))
+        val clips = ProjectExport.inRange(listOf(a, b), restored.workRange(2_500))
+        assertEquals(listOf(1_500L, 300L), clips.map { it.fromMs })
+        assertEquals(listOf(1_000L, 300L), clips.map { it.durationMs })
+        assertEquals(625L, clips.first().overlayStack.single().extra.single()?.fromMs)
+        assertEquals(500L, clips.first().overlayStack.single().motionOffsetMs)
+    }
+
+    @Test
     fun `export can omit both kinds of subtitles while retaining titles`() {
         val title = ProjectTextCue("title", "Opening", 0L, 500L, kind = TextCueKind.TITLE)
         val manual = ProjectTextCue("manual", "Manually entered", 1_000L, 2_000L)

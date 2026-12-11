@@ -13,6 +13,164 @@ import org.junit.Test
 
 class VideoLayersTest {
     @Test
+    fun `next shot fade uses only available incoming source frames before the cut`() {
+        val style = VideoLayers(VideoLayout.COLUMNS, listOf(VideoLayer("side.mp4")),
+            exit = VideoTransition(VideoTransitionMode.NEXT_SHOT, 400), splitBackground = SplitBackground.ORIGINAL)
+        assertEquals(style, VideoLayers.from(style.toJson()))
+        val first = ProjectClip("main.mp4", 0, 1_000, videoLayers = style)
+        val next = ProjectClip("incoming.mp4", 180, 1_000)
+        val project = Project("edit", "Next", clips = listOf(first, next), backgroundColour = 0xff193038.toInt())
+        val clips = project.renderedClips()
+        assertEquals(listOf(820L, 180L, 820L), clips.map { it.durationMs })
+        val fade = clips[1].overlayStack.single()
+        assertEquals("incoming.mp4", fade.visibleLayers().single().file)
+        assertEquals(0L, fade.visibleLayers().single().fromMs)
+        assertEquals(project.backgroundColour, fade.transitionBackground)
+        assertEquals(0.5f, fade.panelMotion(90, 0).opacity, 0.001f)
+        assertEquals(180L, clips.last().fromMs)
+        val noHandle = project.copy(clips = listOf(first, next.copy(fromMs = 0)))
+        assertTrue(noHandle.renderedClips().all { it.overlayStack.isEmpty() })
+    }
+
+    @Test
+    fun `new splits use project background and old splits retain their original backdrop`() {
+        val layout = VideoLayers(VideoLayout.COLUMNS)
+        assertEquals(SplitBackground.PROJECT, VideoLayers.from(layout.toJson()).splitBackground)
+        val old = layout.toJson().apply { remove("splitBackground") }
+        assertEquals(SplitBackground.ORIGINAL, VideoLayers.from(old).splitBackground)
+    }
+
+    @Test
+    fun `removing group layout drops full frame overrides but keeps local layouts`() {
+        val layout = VideoLayers(VideoLayout.COLUMNS, listOf(VideoLayer("other.mp4")))
+        val card = ProjectClip("main.mp4", 0, 3_000, videoLayers = layout)
+            .withVideoLayers(VideoLayers(VideoLayout.FULL, extra = layout.extra), 0L until 1_000L)
+            .withVideoLayers(layout, 1_000L until 2_000L)
+        assertTrue(card.videoLayoutSections.first().layers.extra.isEmpty())
+        val noGroupLayout = card.withVideoLayers(null, null)
+        assertEquals(listOf(1_000L), noGroupLayout.videoLayoutSections.map { it.fromMs })
+        val noLocalLayout = noGroupLayout.withVideoLayers(null, 1_000L until 2_000L)
+        assertTrue(noLocalLayout.videoLayoutSections.isEmpty())
+    }
+
+    @Test
+    fun `resetting a shot crop clears every local fragment inside the shot`() {
+        val crop = SourceCrop(0.1f, 0.1f, 0.8f, 0.8f)
+        val first = ShotCrop("main.mp4", 0, 900, crop)
+        val last = ShotCrop("main.mp4", 1_400, 2_000, crop)
+        val other = ShotCrop("other.mp4", 0, 2_000, crop)
+        val shot = Multicam.Shot(500, 1_500, "main.mp4", 1)
+        val reset = listOf(first, last, other).replaceShotCrop(shot, null)
+        assertEquals(listOf(first.copy(untilMs = 500), last.copy(fromMs = 1_500), other), reset)
+    }
+
+    @Test
+    fun `removing all group videos clears picture edits before media is added again`() {
+        val take = MulticamTake("angle.mp4", 1, 3_000, startMs = 0)
+        val group = MulticamGroup("concert", "Concert", Multicam("ref", 3_000, listOf(take)))
+        val audio = ProjectAudioClip(group.masterId, ProjectMusic("ref", lengthMs = 3_000))
+        val layout = VideoLayers(VideoLayout.COLUMNS, listOf(VideoLayer("other.mp4")))
+        val crop = SourceCrop(0.1f, 0.1f, 0.8f, 0.8f)
+        val card = ProjectClip(group.file, 0, 3_000, videoLayers = layout,
+            videoLayoutSections = listOf(VideoLayoutSection(1_000, 2_000, layout)),
+            shotCrops = listOf(ShotCrop(take.file, 1_000, 2_000, crop)))
+        val original = Project("edit", "Concert", clips = listOf(card),
+            multicamGroups = listOf(group), audioClips = listOf(audio))
+        val empty = original.withGroup(group.copy(montage = group.montage.withMembers(emptyList())))
+        val blank = empty.clips.single()
+        assertEquals(null, blank.videoLayers)
+        assertTrue(blank.videoLayoutSections.isEmpty())
+        assertTrue(blank.shotCrops.isEmpty())
+        assertEquals(audio.copy(lane = 0), empty.masterFor(group))
+        val restored = empty.withGroup(group).renderedClips().single()
+        assertEquals(take.file, restored.file)
+        assertEquals(null, restored.videoLayers)
+        assertEquals(null, restored.framing.crop)
+    }
+
+    @Test
+    fun `multicam rendering subdivisions keep a single timeline plan and a real split can rejoin`() {
+        val montage = Multicam("ref", 3_000, listOf(
+            MulticamTake("main.mp4", 1, 3_000, startMs = 0),
+            MulticamTake("other.mp4", 2, 1_000, startMs = 1_000),
+        ))
+        val group = MulticamGroup("concert", "Concert", montage)
+        val audio = ProjectAudioClip(group.masterId, ProjectMusic("ref", lengthMs = 3_000))
+        val card = ProjectClip(group.file, 0, 3_000, videoLayers = VideoLayers(
+            VideoLayout.COLUMNS, listOf(VideoLayer("other.mp4", camera = 2)),
+        ), shotCrops = listOf(ShotCrop("main.mp4", 0, 3_000, SourceCrop(0.1f, 0.1f, 0.8f, 0.8f))))
+        val project = Project("edit", "Concert", clips = listOf(card), multicamGroups = listOf(group), audioClips = listOf(audio))
+        val rendered = project.renderedClips()
+        assertEquals(listOf(1_000L, 1_000L, 1_000L), rendered.map { it.durationMs })
+        val items = app.goultra.transfer.ui.timelineVideoInfo(project, rendered, group)
+        assertEquals(listOf(true, false, false), items.map { it.planStart })
+        assertEquals(3_000L, app.goultra.transfer.ui.timelinePlanLabels(items).single().untilMs)
+        val shot = montage.shots(0, 3_000).single()
+        val divided = requireNotNull(montage.splitShot(shot, 1_500))
+        val (left, right) = divided.shots(0, 3_000)
+        assertEquals(montage, divided.joinShots(left, right, 0, 3_000))
+    }
+
+    @Test
+    fun `first zone has an independent source and reveals over the original shot`() {
+        val alternate = VideoLayer("angle.mp4", delayMs = 100L, sourceEndMs = 400L)
+        val style = VideoLayers(VideoLayout.COLUMNS, listOf(VideoLayer("right.mp4")),
+            firstZone = alternate, entrance = VideoTransition(VideoTransitionMode.WIPE, 200L),
+            splitBackground = SplitBackground.ORIGINAL)
+        assertEquals(style, VideoLayers.from(style.toJson()))
+        val clip = ProjectClip("original.mp4", 2_000L, 3_000L, videoLayers = style.withMotion(1_000L))
+        val parts = splitAtLayerEdges(clip)
+        assertEquals(listOf(100L, 400L, 500L), parts.map { it.durationMs })
+        assertTrue(parts.all { it.file == clip.file })
+        assertEquals(listOf(null, "angle.mp4", null), parts.map { it.videoLayers?.splitFirstZone?.file })
+        assertEquals(0f, clip.videoLayers!!.panelMotion(0L, 0).opacity, 0f)
+        assertEquals(1f, clip.videoLayers.copy(splitBackground = SplitBackground.PROJECT).panelMotion(0L, 0).opacity, 0f)
+        assertEquals(0.5f, parts[1].videoLayers!!.panelMotion(0L, 0).opacity, 0.001f)
+        assertEquals(null, app.goultra.transfer.ui.liveBaseGeometry(parts[1]).zone)
+    }
+
+    @Test
+    fun `moving partitions cover the canvas from the first zone to the configured split`() {
+        for (layout in VideoLayout.entries) {
+            val point = VideoPoint(0.82f, 0.79f)
+            fun covers(zone: VideoZone, p: VideoPoint) =
+                p.x in zone.left..<zone.right && p.y in zone.top..<zone.bottom && zone.planes.all { it.distance(p) <= 0f }
+
+            val collapsed = layout.zones(0.41f, 0.62f, 0f)
+            assertTrue("$layout must start on zone 1", covers(collapsed.first(), point))
+            assertEquals(1, collapsed.count { covers(it, point) })
+            assertEquals(layout.zones(0.41f, 0.62f), layout.zones(0.41f, 0.62f, 1f))
+            for (p in listOf(0.15f, 0.45f, 0.85f)) for (i in 0..14) for (j in 0..14) {
+                val sample = VideoPoint((i + 0.21f) / 15, (j + 0.64f) / 15)
+                assertEquals("$layout $p $sample", 1, layout.zones(0.41f, 0.62f, p).count { covers(it, sample) })
+            }
+        }
+        assertEquals(0.7f, VideoLayout.COLUMNS.zones(0.4f, 0.5f, 0.5f).first().right, 0.0001f)
+    }
+
+    @Test
+    fun `overlay fade stays on the overlay clock when it crosses a base cut`() {
+        val style = VideoLayers(extra = listOf(VideoLayer("overlay.mp4")),
+            entrance = VideoTransition(VideoTransitionMode.FADE, 400), exit = VideoTransition(VideoTransitionMode.FADE, 200))
+        val overlay = ProjectVideoOverlay("a", 900, 600, 600, style)
+        val clips = composeVideoOverlays(listOf(ProjectClip("one.mp4", 0, 1000), ProjectClip("two.mp4", 0, 1000)), listOf(overlay))
+        assertEquals(100L, clips[2].overlayStack.single().motionOffsetMs)
+        assertEquals(0.5f, clips[2].overlayStack.single().panelMotion(100, 0).opacity, 0.001f)
+        assertEquals(0.5f, clips[2].overlayStack.single().panelMotion(400, 0).opacity, 0.001f)
+        assertEquals(style, VideoLayers.from(style.toJson()))
+    }
+
+    @Test
+    fun `split plates reveal in order and short entrance and exit meet at full size`() {
+        val style = VideoLayers(VideoLayout.GRID, entrance = VideoTransition(VideoTransitionMode.STEPS, 500),
+            exit = VideoTransition(VideoTransitionMode.FLIP, 500)).withMotion(500)
+        assertEquals(1f, style.panelMotion(100, 0).opacity, 0f)
+        assertEquals(0f, style.panelMotion(100, 2).opacity, 0f)
+        assertEquals(PanelMotion.FULL, style.panelMotion(250, 3))
+        assertTrue(style.panelMotion(430, 3).width < style.panelMotion(430, 0).width)
+    }
+
+    @Test
     fun `frozen video gets a single recovery attempt while audio keeps advancing`() {
         val guard = LiveVideoStallGuard()
         assertEquals(LiveStallAction.NONE, guard.check(100, true, 0, 0))
@@ -233,6 +391,44 @@ class VideoLayersTest {
         assertEquals(VideoLayout.DIAGONAL_UP, updated[1].layers.layout)
         assertEquals(2_100L, updated[2].layers.extra.single()!!.fromMs)
         assertEquals(updated[2], VideoLayoutSection.from(updated[2].toJson()))
+    }
+
+    @Test
+    fun `editing a plan inside a wider saved layout leaves the next plan alone`() {
+        val montage = Multicam("ref", 3_000, listOf(
+            MulticamTake("left.mp4", 1, 3_000, startMs = 0),
+            MulticamTake("right.mp4", 2, 3_000, startMs = 0),
+        ), switches = mapOf(1_500L to 2))
+        val group = MulticamGroup("concert", "Concert", montage)
+        val audio = ProjectAudioClip(group.masterId, ProjectMusic("ref", lengthMs = 3_000), fromMs = 500)
+        val shared = VideoLayers(VideoLayout.COLUMNS, listOf(VideoLayer("extra.mp4", 200)))
+        val card = ProjectClip(group.file, 0, audio.durationMs,
+            videoLayoutSections = listOf(VideoLayoutSection(750, 2_500, shared)))
+        val shot = montage.shots(audio.fromMs, audio.sourceEndMs).last()
+        val edit = card.layoutForShot(shot, 1_700, audio.fromMs)
+        assertEquals(1_500L until 2_500L, edit.range)
+        assertEquals(950L, edit.layers?.extra?.single()?.fromMs)
+        val local = edit.layers?.copy(layout = VideoLayout.DIAGONAL_UP)
+        val updated = card.copy(videoLayoutSections = card.videoLayoutSections.replaceSection(edit.range.first, edit.range.last + 1, local))
+        val project = Project("edit", "Concert", clips = listOf(updated), multicamGroups = listOf(group), audioClips = listOf(audio))
+        assertEquals(listOf(null, VideoLayout.COLUMNS, VideoLayout.DIAGONAL_UP, null),
+            project.renderedClips().map { it.videoLayers?.layout })
+    }
+
+    @Test
+    fun `local layout stops at a manual cut even on a continuous angle`() {
+        val montage = Multicam("ref", 3_000, listOf(MulticamTake("angle.mp4", 1, 3_000, startMs = 0)),
+            switches = mapOf(1_500L to 1), manualCuts = setOf(1_500L))
+        val group = MulticamGroup("concert", "Concert", montage)
+        val audio = ProjectAudioClip(group.masterId, ProjectMusic("ref", lengthMs = 3_000))
+        val card = ProjectClip(group.file, 0, audio.durationMs)
+        val shot = montage.shots(audio.fromMs, audio.sourceEndMs).first()
+        val edit = card.layoutForShot(shot, 750, audio.fromMs)
+        assertEquals(0L until 1_500L, edit.range)
+        val selected = VideoLayers(VideoLayout.COLUMNS, listOf(VideoLayer("extra.mp4")))
+        val updated = card.copy(videoLayoutSections = card.videoLayoutSections.replaceSection(edit.range.first, edit.range.last + 1, selected))
+        val project = Project("edit", "Concert", clips = listOf(updated), multicamGroups = listOf(group), audioClips = listOf(audio))
+        assertEquals(listOf(VideoLayout.COLUMNS, null), project.renderedClips().map { it.videoLayers?.layout })
     }
 
     @Test

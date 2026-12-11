@@ -13,6 +13,77 @@ import org.junit.Test
 
 class MulticamTest {
     @Test
+    fun `main camera holds long shots and backup covers the exact gap between its takes`() {
+        val group = Multicam("ref", 10_000, listOf(
+            MulticamTake("main-a", 1, 3_300, 0), MulticamTake("main-b", 1, 4_800, 5_200),
+            MulticamTake("backup", 2, 10_000, 0), MulticamTake("insert", 3, 10_000, cutaway = true),
+        ))
+        val slots = (0L until 10_000L step 2_000L).map { Montage.Slot(it, it + 2_000L, 0.5f) }
+        val plans = mapOf(1 to CameraPlan(CameraRole.PRIMARY, ShotSize.WIDE), 2 to CameraPlan(CameraRole.BACKUP))
+        val result = group.autoSwitch(slots, cameraPlans = plans)
+        assertEquals(listOf(0L, 3_300L, 5_200L), result.shots(0, 10_000).map { it.start })
+        assertEquals(listOf("main-a", "backup", "main-b"), result.shots(0, 10_000).map { it.file })
+        assertTrue(result.cutaways.isEmpty())
+    }
+
+    @Test
+    fun `a synchronized close-up takes the drop and camera roles round trip with their shot sizes`() {
+        val montage = Multicam("ref", 12_000, listOf(
+            MulticamTake("wide", 1, 12_000, 0), MulticamTake("medium", 2, 12_000, 0),
+            MulticamTake("close", 3, 12_000, 0), MulticamTake("insert", 4, 12_000, cutaway = true),
+        ))
+        val plans = mapOf(1 to CameraPlan(CameraRole.PRIMARY, ShotSize.WIDE),
+            2 to CameraPlan(CameraRole.ACCENT, ShotSize.MEDIUM), 3 to CameraPlan(CameraRole.ACCENT, ShotSize.CLOSE))
+        val slots = (0L until 12_000L step 4_000L).map { Montage.Slot(it, it + 4_000L, 0.5f) }
+        val result = montage.autoSwitch(slots, drops = setOf(4_000L), cameraPlans = plans)
+        val shots = result.shots(0, 12_000)
+        assertEquals(listOf(0L, 4_000L, 6_500L), shots.map { it.start })
+        assertEquals(listOf("wide", "close", "wide"), shots.map { it.file })
+        assertTrue(result.cutaways.isEmpty())
+        val entry = MulticamGroup("group", "Concert", result, cameraPlans = plans)
+        val project = Project("p", "Concert", multicamGroups = listOf(entry))
+        assertEquals(plans, Project.decode(Project.encode(project))?.group("group")?.cameraPlans)
+    }
+
+    @Test
+    fun `empty multicam removes old edits and shows one uninterrupted gap`() {
+        val group = Multicam("a", 9_000, listOf(MulticamTake("a", 1, 9_000, 0)),
+            switches = mapOf(1_000L to 1), manualCuts = setOf(1_000L), splitCuts = setOf(4_000L))
+        val removed = group.withMembers(emptyList())
+        assertTrue(removed.splitCuts.isEmpty() && removed.switches.isEmpty() && removed.manualCuts.isEmpty())
+        val old = group.copy(takes = emptyList())
+        assertEquals(listOf(Multicam.GAP_FILE), old.shots(0, 9_000, preserveBoundaries = true).map { it.file })
+    }
+
+    @Test
+    fun `dragging a cutaway can dock either edge without overlapping a neighbour`() {
+        val take = MulticamTake("insert.mp4", 2, 8_000, cutaway = true)
+        val cut = MulticamCutaway(take.file, 1_000, 500, 1_000)
+        val neighbour = MulticamCutaway(take.file, 3_000, 2_500, 1_500, manual = true)
+        val group = Multicam("ref", 7_000, listOf(take), cutaways = listOf(cut, neighbour))
+        val drag = checkNotNull(group.cutawayDrag(cut, CutawayHandle.BODY, 0, 7_000, emptyList()))
+        val docked = drag.at(930, 100)
+        assertEquals(2_000L, docked.atMs)
+        assertEquals(neighbour.atMs, docked.endMs)
+        assertEquals(4_500L, drag.at(3_450, 100).atMs)
+        assertEquals(listOf(docked.copy(manual = true), neighbour),
+            group.applyCutawayDrag(cut, docked, 0, 7_000)?.cutaways)
+    }
+
+    @Test
+    fun `trim handles keep the opposite edge fixed and respect media and neighbours`() {
+        val take = MulticamTake("insert.mp4", 2, 4_000, cutaway = true, sourceFromMs = 500)
+        val cut = MulticamCutaway(take.file, 1_000, 800, 1_000)
+        val neighbour = MulticamCutaway(take.file, 3_000, 2_500, 1_000)
+        val group = Multicam("ref", 7_000, listOf(take), cutaways = listOf(cut, neighbour))
+        val left = checkNotNull(group.cutawayDrag(cut, CutawayHandle.START, 0, 7_000, emptyList())).at(-600, 100)
+        assertEquals(cut.copy(atMs = 700, fromMs = 500, lengthMs = 1_300), left)
+        val right = checkNotNull(group.cutawayDrag(cut, CutawayHandle.END, 0, 7_000, emptyList())).at(985, 100)
+        assertEquals(cut.copy(lengthMs = 2_000), right)
+        assertEquals(neighbour, group.applyCutawayDrag(cut, right, 0, 7_000)?.cutaways?.last())
+    }
+
+    @Test
     fun `a manual replacement preserves its exact range and leaves the tail open for auto cuts`() {
         val group = Multicam("front", 9_882L, listOf(
             MulticamTake("front", 1, 9_882L, 0), MulticamTake("side", 2, 9_882L, 0),
@@ -181,15 +252,25 @@ class MulticamTest {
     }
 
     @Test
-    fun `a cut in the last shot can switch to an angle that ends before it`() {
+    fun `split keeps the angle and joins identical neighbours back without a picture change`() {
         val group = Multicam("a", 9_000L, listOf(
             MulticamTake("a", 1, 9_000L, 0L), MulticamTake("b", 2, 2_500L, 3_000L),
         ))
         val shot = group.shots(0L, 9_000L).single()
-        assertEquals(2 to 5_500L, group.cutAt(shot, 4_000L))
-        assertNull(group.cutAt(shot, 9_000L))
-        val cut = checkNotNull(group.replaceShot(4_000L, 5_500L, 2))
-        assertEquals(listOf("a", "b", "a"), cut.shots(0L, 9_000L).map { it.file })
+        assertNull(group.splitShot(shot, 9_000L))
+        val split = checkNotNull(group.splitShot(shot, 4_000L))
+        assertEquals(group.switches, split.switches)
+        assertEquals(split, Multicam.from(split.toJson()))
+        val (left, right) = split.shots(0, 9_000)
+        assertEquals(listOf("a", "a"), listOf(left.file, right.file))
+        assertEquals(4_000L, right.start)
+        assertEquals(group, split.joinShots(left, right, 0, 9_000))
+        assertEquals(setOf(4_300L), split.roll(left, right, 4_300L)?.splitCuts)
+
+        val changed = checkNotNull(split.replaceShot(right.start, 5_500L, 2))
+        val shots = changed.shots(0, 9_000)
+        assertEquals(listOf("a", "b", "a"), shots.map { it.file })
+        assertNull(changed.joinShots(shots[0], shots[1], 0, 9_000))
     }
 
     @Test

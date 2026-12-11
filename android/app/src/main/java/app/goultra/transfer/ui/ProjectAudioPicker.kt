@@ -55,6 +55,7 @@ internal fun ProjectAudioPicker(vm: CameraController, project: Project, onDismis
             setAudioAttributes(AudioAttributes.DEFAULT, true)
         }
     }
+    KeepScreenAwake(player)
     DisposableEffect(player) {
         val listener = object : Player.Listener {
             override fun onEvents(p: Player, events: Player.Events) {

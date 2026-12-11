@@ -136,6 +136,8 @@ fun GalleryScreen(
     onOpenOsc: () -> Unit,
 ) {
     val vm = controller
+    var showHelp by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    if (showHelp) HelpDialog { showHelp = false }
     // Asking for the camera brings back the link hints put away with ×.
     val connect = { vm.showLinkHints(); onConnect() }
     val snackbar = remember { SnackbarHostState() }
@@ -196,6 +198,7 @@ fun GalleryScreen(
                             DropdownMenuItem({ Text(tr("Отключиться", "Disconnect")) }, { menu = false; vm.disconnect() })
                         }
                         DropdownMenuItem({ Text(tr("Настройки", "Settings")) }, { menu = false; showSettings = true })
+                        DropdownMenuItem({ Text(tr("Справка", "Help")) }, { menu = false; showHelp = true })
                         DropdownMenuItem({ Text(tr("О приложении", "About")) }, { menu = false; showAbout = true })
                         DropdownMenuItem({ Text(tr("Проверить обновление", "Check for updates")) }, { menu = false; vm.checkUpdate(manual = true) })
                         if (!vm.editorOnly) DropdownMenuItem({ Text(tr("Настроить камеру заново", "Set up the camera again")) }, { menu = false; vm.restartOnboarding() })
@@ -395,8 +398,10 @@ private fun FileGrid(vm: CameraController, snackbar: SnackbarHostState) {
     }
     LaunchedEffect(playingAudio) { if (playingAudio == null) audioPreview = null }
     if (playingAudio != null) {
-        DisposableEffect(playingAudio) {
+        val awake = LocalScreenAwake.current
+        DisposableEffect(playingAudio, awake) {
             val player = ExoPlayer.Builder(context).build()
+            val stopObserving = awake?.observe(player)
             player.addListener(object : Player.Listener {
                 override fun onPlaybackStateChanged(state: Int) {
                     if (state == Player.STATE_ENDED && audioPreview == playingAudio) audioPreview = null
@@ -411,7 +416,10 @@ private fun FileGrid(vm: CameraController, snackbar: SnackbarHostState) {
             player.setMediaItem(MediaItem.fromUri(checkNotNull(playingAudio.localUri)))
             player.prepare()
             player.play()
-            onDispose { player.release() }
+            onDispose {
+                stopObserving?.invoke()
+                player.release()
+            }
         }
     }
     val byDay = remember(files) { files.groupBy { it.created?.toLocalDate() } }

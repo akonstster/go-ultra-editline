@@ -31,14 +31,18 @@ data class ProjectClip(
     val videoLayers: VideoLayers? = null,
     val overlayStack: List<VideoLayers> = emptyList(),
     val videoLayoutSections: List<VideoLayoutSection> = emptyList(),
+    internal val shotCrops: List<ShotCrop> = emptyList(),
+    val customEnding: Boolean = false,
+    internal val montagePlanStart: Boolean = true,
 ) {
-    val hasCompositing: Boolean get() = videoLayers != null || overlayStack.isNotEmpty()
+    val hasCompositing: Boolean get() = videoLayers != null || overlayStack.isNotEmpty() || framing.crop?.isFull == false
     internal val sourceSoundGain: Double get() {
         if (muteSource) return 0.0
         val layout = videoLayers?.takeIf { it.layout != null && it.layout != VideoLayout.FULL } ?: return 1.0
         return if (layout.baseMuted == true) 0.0 else layout.baseVolume
     }
     fun compositingLayers(): List<VideoLayers> = listOfNotNull(videoLayers) + overlayStack
+
     /** A marked short piece (the camera's marks or the user's edit), a piece of a long take, or a still. */
     enum class Role { TAKE, INSERT, STILL }
 
@@ -49,6 +53,7 @@ data class ProjectClip(
         put("from", fromMs)
         put("to", toMs)
         if (auto) put("auto", true)
+        if (customEnding) put("customEnding", true)
         atMs?.let { put("at", it) }
         if (role != Role.TAKE) put("role", role.name)
         energy?.let { put("energy", it) }
@@ -58,6 +63,7 @@ data class ProjectClip(
         if (videoLayoutSections.isNotEmpty()) put("videoLayoutSections", JSONArray().apply {
             videoLayoutSections.forEach { put(it.toJson()) }
         })
+        if (shotCrops.isNotEmpty()) put("shotCrops", JSONArray().apply { shotCrops.forEach { put(it.toJson()) } })
     }
 
     companion object {
@@ -72,6 +78,7 @@ data class ProjectClip(
                 fromMs = from,
                 toMs = to,
                 auto = o.optBoolean("auto", false),
+                customEnding = o.optBoolean("customEnding"),
                 atMs = if (o.has("at")) o.optLong("at") else null,
                 role = runCatching { Role.valueOf(o.optString("role", Role.TAKE.name)) }.getOrDefault(Role.TAKE),
                 energy = if (o.has("energy")) o.optDouble("energy").takeIf { !it.isNaN() } else null,
@@ -80,6 +87,9 @@ data class ProjectClip(
                 videoLayers = o.optJSONObject("videoLayers")?.let(VideoLayers::from),
                 videoLayoutSections = o.optJSONArray("videoLayoutSections")?.let { parts ->
                     (0 until parts.length()).mapNotNull { parts.optJSONObject(it)?.let(VideoLayoutSection::from) }
+                }.orEmpty(),
+                shotCrops = o.optJSONArray("shotCrops")?.let { parts ->
+                    (0 until parts.length()).mapNotNull { parts.optJSONObject(it)?.let(ShotCrop::decode) }
                 }.orEmpty(),
             )
         }
@@ -130,6 +140,9 @@ data class ProjectMusic(
     val analysisMode: AudioAnalysisMode = AudioAnalysisMode.AUTO,
     val detectedMode: AudioAnalysisMode? = null,
     val recordedAtMs: Long? = null,
+    val tempoAnchors: List<TempoAnchor> = emptyList(),
+    val tempoBase: List<Long>? = null,
+    val deepTempo: Boolean = false,
 ) {
     fun addedDrop(atMs: Long): ProjectMusic {
         if (atMs !in 0 until lengthMs || atMs in drops) return this
@@ -176,6 +189,9 @@ data class ProjectMusic(
         if (analysisMode != AudioAnalysisMode.AUTO) put("analysisMode", analysisMode.name)
         detectedMode?.let { put("detectedMode", it.name) }
         recordedAtMs?.let { put("recordedAt", it) }
+        if (tempoAnchors.isNotEmpty()) put("tempoAnchors", JSONArray().apply { tempoAnchors.forEach { put(it.toJson()) } })
+        tempoBase?.let { put("tempoBase", JSONArray(it)) }
+        if (deepTempo) put("deepTempo", true)
     }
 
     companion object {
@@ -208,6 +224,13 @@ data class ProjectMusic(
                     ?: AudioAnalysisMode.AUTO,
                 detectedMode = AudioAnalysisMode.entries.firstOrNull { it.name == o.optString("detectedMode") },
                 recordedAtMs = o.optLong("recordedAt").takeIf { it > 0L },
+                tempoAnchors = o.optJSONArray("tempoAnchors")?.let { a -> (0 until a.length()).mapNotNull { i ->
+                    val anchor = a.optJSONObject(i) ?: return@mapNotNull null
+                    val at = anchor.optLong("at", -1)
+                    TempoAnchor(at, anchor.optDouble("bpm").takeIf { it in 20.0..400.0 }).takeIf { at >= 0 }
+                }.distinctBy { it.atMs }.sortedBy { it.atMs } }.orEmpty(),
+                tempoBase = o.optJSONArray("tempoBase")?.let { a -> (0 until a.length()).map { a.optLong(it) } },
+                deepTempo = o.optBoolean("deepTempo"),
             )
         }
     }
@@ -272,6 +295,7 @@ data class MulticamGroup(
     val dynamics: Dynamics = Dynamics.EVEN,
     val customMontage: Montage.Custom = Montage.Custom(),
     val cutawayMode: CutawayMode = CutawayMode.ACCENTS,
+    val cameraPlans: Map<Int, CameraPlan> = emptyMap(),
 ) {
     val file: String get() = "${Multicam.GROUP_FILE}:$id"
     val masterId: String get() = "${Multicam.MASTER_ID}:$id"
@@ -316,7 +340,17 @@ data class Project(
     val independentClips: Boolean = false,
     val variantOf: String? = null,
     val videoOverlays: List<ProjectVideoOverlay> = emptyList(),
+    val exportWatermark: Boolean = true,
+    val endingOffered: Boolean = false,
+    val workInMs: Long? = null,
+    val workOutMs: Long? = null,
 ) {
+    fun workRange(totalMs: Long): LongRange? {
+        val start = workInMs?.coerceIn(0L, totalMs) ?: return null
+        val end = workOutMs?.coerceIn(0L, totalMs) ?: return null
+        return (start until end).takeUnless(LongRange::isEmpty)
+    }
+
     val usesLocalPieceEdits: Boolean get() = independentClips || variantOf != null
     val audioEndMs: Long get() = audioClips.maxOfOrNull { it.endMs } ?: 0L
     val overlayEndMs: Long get() = videoOverlays.maxOfOrNull { it.endMs } ?: 0L
@@ -326,33 +360,51 @@ data class Project(
     fun masterFor(group: MulticamGroup): ProjectAudioClip? = audioClips.firstOrNull { it.id == group.masterId }
 
     fun renderedClips(audition: String? = null): List<ProjectClip> {
-        val base = clips.flatMap { renderCardFor(it, audition) }.flatMap(::splitAtLayerEdges)
-        return if (audition == null) composeVideoOverlays(base, videoOverlays) else base
+        val pictures = clips.flatMap { renderCardFor(it, audition) }
+        val base = pictures.flatMap(::splitAtLayerEdges)
+        if (audition != null) return base
+        return composeVideoOverlays(base, splitExitTransitions(pictures, frame, backgroundColour) + videoOverlays)
     }
 
     private fun renderCardFor(card: ProjectClip, audition: String?): List<ProjectClip> {
         val group = groupForCard(card.file) ?: return listOf(
-            if (card.videoLayers?.layout == VideoLayout.FULL) card.copy(videoLayers = null) else card,
+            card.copy(videoLayers = card.videoLayers?.takeUnless { it.layout == VideoLayout.FULL }?.withMotion(card.durationMs)),
         )
         val master = masterFor(group) ?: return listOf(card)
         return if (audition == null) {
             var start = master.fromMs
-            val sections = card.videoLayoutSections
-            val layers = listOfNotNull(card.videoLayers) + sections.map { it.layers }
-            val angles = layers.any { style -> style.visibleLayers().any { it.camera != null } }
-            group.montage.clips(fromMs = master.fromMs, untilMs = master.sourceEndMs, preserveBoundaries = angles).flatMap { shot ->
+            val sections = card.activeLayoutSections()
+            val cameraEdges = group.montage.takes.filter { !it.cutaway && !it.needsReview && it.startMs != null }
+                .groupBy { it.camera }.mapValues { (_, takes) -> takes.flatMap { listOfNotNull(it.startMs, it.endMs) } }
+            val assignedAngles = (listOfNotNull(card.videoLayers) + sections.map { it.layers })
+                .flatMap { it.visibleLayers().mapNotNull(VideoLayer::camera) }.distinct()
+            val layoutEdges = (sections.flatMap { listOf(it.fromMs, it.untilMs) } +
+                assignedAngles.flatMap { cameraEdges[it].orEmpty() }).distinct()
+            val cropEdges = card.shotCrops.groupBy { it.file }.mapValues { (_, crops) ->
+                crops.flatMap { listOf(it.fromMs, it.untilMs) }.distinct()
+            }
+            group.montage.clips(fromMs = master.fromMs, untilMs = master.sourceEndMs).flatMap { shot ->
                 val origin = start
                 start += shot.durationMs
-                val edges = (listOf(origin, start) + sections.flatMap { listOf(it.fromMs, it.untilMs) }
+                if (shot.file == Multicam.GAP_FILE && group.montage.takes.isEmpty()) return@flatMap listOf(shot)
+                val edges = (listOf(origin, start) + (layoutEdges + cropEdges[shot.file].orEmpty())
                     .filter { it > origin && it < start }).distinct().sorted()
                 edges.zipWithNext().map { (from, until) ->
+                    val shotCrop = card.shotCrops.cropFor(shot.file, from, until)?.crop
                     val section = sections.lastOrNull { it.fromMs <= from && from < it.untilMs }
                     val styleStart = section?.fromMs ?: master.fromMs
                     // FULL can override a group layout on this section. The ordinary crop applies to the result.
                     val style = (section?.layers ?: card.videoLayers)?.takeUnless { it.layout == VideoLayout.FULL }
                     val input = if (shot.role == ProjectClip.Role.STILL) 0L else shot.fromMs + from - origin
-                    shot.copy(muteSource = true, fromMs = input, toMs = input + until - from, framing = card.framing,
-                        videoLayers = style?.forMulticam(group.montage, styleStart, from - styleStart))
+                    val styleEnd = section?.untilMs ?: master.sourceEndMs
+                    val resolved = style?.forMulticam(group.montage, styleStart, from - styleStart)
+                        ?.withMotion(styleEnd - styleStart, from - styleStart)
+                    shot.copy(muteSource = true, fromMs = input, toMs = input + until - from, montagePlanStart = from == origin,
+                        framing = card.framing.copy(crop = shotCrop ?: card.framing.crop),
+                        videoLayers = resolved?.let { layout ->
+                            if (shotCrop == null || layout.baseFraming.crop != null) layout
+                            else layout.copy(baseFraming = layout.baseFraming.copy(crop = shotCrop))
+                        })
                 }
             }
         } else group.montage.audition(audition, master.fromMs, master.sourceEndMs).map { it.copy(framing = card.framing) }
@@ -367,11 +419,20 @@ data class Project(
     }
 
     fun withGroup(group: MulticamGroup, master: ProjectAudioClip? = null): Project {
-        val groups = if (group(group.id) == null) multicamGroups + group
-            else multicamGroups.map { if (it.id == group.id) group else it }
+        val cameras = group.montage.takes.filterNot { it.cutaway }.map { it.camera }.toSet()
+        val updated = group.copy(cameraPlans = group.cameraPlans.filter { (camera, plan) ->
+            camera in cameras && plan != CameraPlan()
+        })
+        val groups = if (group(group.id) == null) multicamGroups + updated
+            else multicamGroups.map { if (it.id == group.id) updated else it }
         val audio = if (master == null) audioClips else audioClips.filterNot { it.id == group.masterId } + master
-        val cards = if (clips.any { it.file == group.file }) clips
-            else clips + ProjectClip(group.file, 0L, master?.durationMs ?: group.montage.durationMs)
+        val cards = if (clips.any { it.file == group.file }) {
+            val wasEmpty = group(group.id)?.montage?.takes?.isEmpty() == true
+            if (group.montage.takes.isEmpty() || wasEmpty) clips.map { clip ->
+                if (clip.file == group.file) clip.copy(videoLayers = null, videoLayoutSections = emptyList(),
+                    shotCrops = emptyList()) else clip
+            } else clips
+        } else clips + ProjectClip(group.file, 0L, master?.durationMs ?: group.montage.durationMs)
         val snapshot = previous.takeIf { cards == clips && (master == null || masterFor(group)?.durationMs == master.durationMs) }
         return copy(clips = cards, audioClips = audio, multicamGroups = groups, previous = snapshot).withMulticamAudio()
     }
@@ -427,11 +488,12 @@ data class Project(
     fun autoMontaged(next: List<ProjectClip>): Project {
         if (next.isEmpty()) return this
         val base = montageBase()
-        if (next == clips) return this
-        // Rebuilding an existing auto montage must keep the original pieces as the one undo point: using the last
-        // result as the new snapshot made «отменить авто» return a previous montage instead of the user's material.
-        if (next == base) return copy(clips = base, previous = null)
-        return copy(previous = base, clips = next)
+        val result = next.filterNot { ProjectBranding.isSpecial(it) }
+        val ending = clips.filter { ProjectBranding.isEnding(it) }
+        // Keep the original material as the undo point. The generated ending is outside the montage.
+        if (result == clips.filterNot { ProjectBranding.isSpecial(it) }) return this
+        if (result == base) return copy(clips = base + ending, previous = null)
+        return copy(previous = base, clips = result + ending)
     }
 
     /**
@@ -439,8 +501,11 @@ data class Project(
      * taken before it is. Otherwise every rerun would chop the previous montage's small pieces again and lose the
      * original ranges that undo promises to bring back.
      */
-    fun montageBase(): List<ProjectClip> =
-        if (previous != null && clips.isNotEmpty() && clips.all { it.auto || MulticamGroup.isCard(it.file) }) previous else clips
+    fun montageBase(): List<ProjectClip> {
+        val content = clips.filterNot { ProjectBranding.isSpecial(it) }
+        return if (previous != null && content.isNotEmpty() && content.all { it.auto || MulticamGroup.isCard(it.file) })
+            previous.filterNot { ProjectBranding.isSpecial(it) } else content
+    }
 
     internal fun montageAroundGroups(track: Montage.Track, seed: Long): List<ProjectClip> = buildList {
         val pending = mutableListOf<ProjectClip>()
@@ -466,7 +531,10 @@ data class Project(
     }
 
     /** «Отменить авто»: the pieces as they were before the last auto montage; one undo, as the plan says. */
-    fun undoAutoMontage(): Project = previous?.let { copy(clips = it, previous = null) } ?: this
+    fun undoAutoMontage(): Project = previous?.let { base ->
+        val ending = clips.filter { ProjectBranding.isEnding(it) }
+        copy(clips = base.filterNot { ProjectBranding.isSpecial(it) } + ending, previous = null)
+    } ?: this
 
     /**
      * A change made by hand after an auto montage invalidates its undo snapshot: restoring the snapshot later would
@@ -543,6 +611,10 @@ data class Project(
             put("id", p.id)
             put("name", p.name)
             put("created", p.createdMs)
+            if (!p.exportWatermark) put("exportWatermark", false)
+            if (p.endingOffered) put("endingOffered", true)
+            p.workInMs?.let { put("workIn", it) }
+            p.workOutMs?.let { put("workOut", it) }
             if (p.scenario != Scenario.CUSTOM) put("scenario", p.scenario.name)
             if (p.dynamics != Dynamics.EVEN) put("dynamics", p.dynamics.name)
             if (p.customMontage != Montage.Custom()) put("customMontage", customJson(p.customMontage))
@@ -551,7 +623,13 @@ data class Project(
                 p.multicamGroups.forEach { group -> put(JSONObject().put("id", group.id)
                     .put("name", group.name).put("montage", group.montage.toJson())
                     .put("scenario", group.scenario.name).put("dynamics", group.dynamics.name)
-                    .put("customMontage", customJson(group.customMontage)).put("cutawayMode", group.cutawayMode.name)) }
+                    .put("customMontage", customJson(group.customMontage)).put("cutawayMode", group.cutawayMode.name).apply {
+                        if (group.cameraPlans.isNotEmpty()) put("cameraPlans", JSONObject().apply {
+                            group.cameraPlans.toSortedMap().forEach { (camera, plan) ->
+                                put(camera.toString(), JSONObject().put("role", plan.role.name).put("size", plan.size.name))
+                            }
+                        })
+                    }) }
             })
             put("clips", JSONArray().apply { p.clips.forEach { put(it.toJson()) } })
             put("audioClips", JSONArray().apply { p.audioClips.forEach { put(it.toJson()) } })
@@ -579,6 +657,10 @@ data class Project(
                 id = id,
                 name = name,
                 createdMs = o.optLong("created", 0L),
+                exportWatermark = o.optBoolean("exportWatermark", true),
+                endingOffered = o.optBoolean("endingOffered"),
+                workInMs = o.optLong("workIn", -1L).takeIf { it >= 0L },
+                workOutMs = o.optLong("workOut", -1L).takeIf { it >= 0L },
                 scenario = enumOf(o.optString("scenario"), Scenario.CUSTOM),
                 dynamics = enumOf(o.optString("dynamics"), Dynamics.EVEN),
                 customMontage = readCustom(o.optJSONObject("customMontage")),
@@ -611,7 +693,15 @@ data class Project(
                         MulticamGroup(key, item.optString("name"), montage,
                             enumOf(item.optString("scenario"), Scenario.CUSTOM), enumOf(item.optString("dynamics"), Dynamics.EVEN),
                             readCustom(item.optJSONObject("customMontage")),
-                            enumOf(item.optString("cutawayMode"), CutawayMode.ACCENTS))
+                            enumOf(item.optString("cutawayMode"), CutawayMode.ACCENTS),
+                            item.optJSONObject("cameraPlans")?.let { plans ->
+                                plans.keys().asSequence().mapNotNull { name ->
+                                    val camera = name.toIntOrNull() ?: return@mapNotNull null
+                                    val plan = plans.optJSONObject(name) ?: return@mapNotNull null
+                                    camera to CameraPlan(enumOf(plan.optString("role"), CameraRole.AUTO),
+                                        enumOf(plan.optString("size"), ShotSize.UNSPECIFIED))
+                                }.toMap()
+                            }.orEmpty())
                     }.distinctBy { it.id }
                 }.orEmpty(),
             )

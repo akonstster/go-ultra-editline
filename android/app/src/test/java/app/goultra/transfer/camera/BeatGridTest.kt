@@ -16,6 +16,20 @@ import kotlin.random.Random
 /** The beat detector on sound made here: clicks at a known tempo and phase, over a hum, and noise without a beat. */
 class BeatGridTest {
     @Test
+    fun `section phase favours attacks recurring across blocks over a loud offbeat`() {
+        val low = FloatArray(2400)
+        val broad = FloatArray(2400)
+        for (frame in 12 until 2350 step 50) {
+            low[frame] = 1f
+            broad[frame] = 1f
+            low[frame + 25] = if (frame in 800..1199) 4f else 0.3f
+            broad[frame + 25] = if (frame in 800..1199) 5f else 0.4f
+        }
+        val corrected = BeatGrid.refineSectionPhase(broad, low, 100.0, 0, 24_000, 370, 500.0)
+        assertEquals(120.0, corrected, 12.0)
+    }
+
+    @Test
     fun `a repeated kick pair anchors the grid at its first attack`() {
         val sampleRate = 22_050
         val period = 32 * 512_000.0 / sampleRate

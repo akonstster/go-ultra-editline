@@ -60,7 +60,7 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 
 internal sealed interface VideoDragDraft {
-    data class Overlay(val clip: ProjectVideoOverlay) : VideoDragDraft
+    data class Overlay(val clip: ProjectVideoOverlay, val previewMs: Long? = null) : VideoDragDraft
     data class Zone(val source: TimelineSplitSource, val layer: VideoLayer) : VideoDragDraft
 }
 
@@ -131,7 +131,12 @@ internal fun VideoOverlayLane(vm: CameraController, rows: List<List<ProjectVideo
         val next = snapped?.first ?: raw
         pending = next
         snapAt = snapped?.second
-        drawDraft(VideoDragDraft.Overlay(next))
+        val at = when (edge) {
+            OverlayDragEdge.START -> next.startMs
+            OverlayDragEdge.END -> next.endMs - 1
+            OverlayDragEdge.MOVE -> null
+        }
+        drawDraft(VideoDragDraft.Overlay(next, at))
     }
     fun finishGesture() {
         pending = null
@@ -269,7 +274,8 @@ internal fun VideoOverlayLane(vm: CameraController, rows: List<List<ProjectVideo
                                                             geometry.rawX(if (start) original.startMs else original.endMs, initial),
                                                             initial, geometry.pxPerMs.coerceAtLeast(0.0001f))
                                                         pending = original
-                                                        drawDraft(VideoDragDraft.Overlay(original))
+                                                        drawDraft(VideoDragDraft.Overlay(original,
+                                                            if (start) original.startMs else original.endMs - 1))
                                                         trimActive(true)
                                                     },
                                                     onHorizontalDrag = { change, dx ->
@@ -281,7 +287,10 @@ internal fun VideoOverlayLane(vm: CameraController, rows: List<List<ProjectVideo
                                                         }
                                                     },
                                                     onDragEnd = {
-                                                        trim?.let { before -> pending?.let { commit(before.clip, it) } }
+                                                        trim?.let { before -> pending?.let {
+                                                            commit(before.clip, it)
+                                                            select(it, if (before.start) it.startMs else it.endMs - 1)
+                                                        } }
                                                         finishGesture()
                                                     },
                                                     onDragCancel = { finishGesture() },
@@ -346,8 +355,8 @@ internal fun timelineSplitSources(project: Project): List<List<TimelineSplitSour
     return project.clips.flatMapIndexed { index, clip ->
         val layout = clip.videoLayers?.takeIf { it.layout != null && it.layout != VideoLayout.FULL }
         if (layout == null || project.groupForCard(clip.file) != null) emptyList()
-        else layout.extra.take(layout.extraSlots).mapIndexedNotNull { slot, layer ->
-            layer?.let { TimelineSplitSource(index, clip, starts[index], slot + 1, it) }
+        else layout.pictureLayers().map { (slot, layer) ->
+            TimelineSplitSource(index, clip, starts[index], slot, layer)
         }
     }.groupBy { it.zone }.toSortedMap().values.toList()
 }
@@ -437,9 +446,7 @@ internal fun SplitVideoLane(vm: CameraController, rows: List<List<TimelineSplitS
                                         if (before != null && after != null) {
                                             val layout = requireNotNull(before.parent.videoLayers)
                                             vm.setVideoLayers(before.index, before.parent,
-                                                layout.copy(extra = layout.extra.mapIndexed { i, source ->
-                                                    if (i == before.zone - 1) after else source
-                                                }))
+                                                layout.withZoneLayer(before.zone, after))
                                         }
                                         pending = null
                                         drawDraft(null)

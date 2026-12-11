@@ -69,9 +69,9 @@ object ProjectSound {
     internal fun renderLane(
         clips: List<ProjectAudioClip>, lengthMs: Long, open: (String) -> ClipAudio.PcmSource?,
         file: File, overlays: List<ProjectAudioClip> = emptyList(),
-        musicGain: Float = 1f, videoGain: Float = 1f, cancelled: () -> Boolean,
+        musicGain: Float = 1f, videoGain: Float = 1f, timelineFromMs: Long = 0L, cancelled: () -> Boolean,
     ) {
-        Wave(clips, lengthMs, open, overlays = overlays, masterLevels = { musicGain to videoGain }).use { wave ->
+        Wave(clips, lengthMs, open, overlays = overlays, timelineFromMs = timelineFromMs, masterLevels = { musicGain to videoGain }).use { wave ->
             file.outputStream().buffered().use { stream ->
                 val buffer = ByteArray(CHUNK * FRAME_BYTES)
                 while (true) {
@@ -94,6 +94,7 @@ object ProjectSound {
         clipLevels: (() -> Map<String, Double>)? = null,
         overlays: List<ProjectAudioClip> = emptyList(),
         private val masterLevels: () -> Pair<Float, Float> = { 1f to 1f },
+        timelineFromMs: Long = 0L,
     ) : java.io.Closeable {
         private val dataBytes = lengthMs * (RATE / 1000L) * FRAME_BYTES
         val length = WAVE_HEADER_BYTES + dataBytes
@@ -105,9 +106,10 @@ object ProjectSound {
             put("data".toByteArray()).putInt(dataBytes.toInt())
         }.array()
         private val dataStart = (position - WAVE_HEADER_BYTES).coerceAtLeast(0L)
-        private val track = LaneReader(clips, open, dataStart / FRAME_BYTES, clipLevels)
+        private val firstTimelineFrame = timelineFromMs * (RATE / 1000L) + dataStart / FRAME_BYTES
+        private val track = LaneReader(clips, open, firstTimelineFrame, clipLevels)
         private val video = overlays.takeIf { it.isNotEmpty() }?.let {
-            LaneReader(it, open, dataStart / FRAME_BYTES, clipLevels, independent = true)
+            LaneReader(it, open, firstTimelineFrame, clipLevels, independent = true)
         }
         private val samples = FloatArray(CHUNK * CHANNELS)
         private val videoSamples = video?.let { FloatArray(CHUNK * CHANNELS) }

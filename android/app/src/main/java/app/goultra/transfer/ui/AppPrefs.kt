@@ -86,6 +86,9 @@ object AppPrefs {
     var previewCacheMb by mutableStateOf(PREVIEW_CACHE_DEFAULT_MB)
         private set
 
+    var splashSound by mutableStateOf(true)
+        private set
+
     var projectPreviewColour by mutableStateOf(false)
         private set
     internal var whisperModel by mutableStateOf(LocalWhisper.Model.BASE)
@@ -99,6 +102,7 @@ object AppPrefs {
         theme = runCatching { ThemeMode.valueOf(prefs.getString("theme", null)!!) }.getOrDefault(ThemeMode.SYSTEM)
         language = runCatching { LanguageMode.valueOf(prefs.getString("language", null)!!) }.getOrDefault(LanguageMode.SYSTEM)
         metronome = prefs.getBoolean("metronome", false)
+        splashSound = prefs.getBoolean("splashSound", true)
         projectPreviewColour = prefs.getBoolean("projectPreviewColour", false)
         whisperModel = LocalWhisper.Model.entries.firstOrNull { it.name == prefs.getString("whisperModel", null) }
             ?: LocalWhisper.Model.BASE
@@ -121,6 +125,11 @@ object AppPrefs {
     fun chooseMetronome(on: Boolean) {
         metronome = on
         context?.getSharedPreferences(FILE, 0)?.edit()?.putBoolean("metronome", on)?.apply()
+    }
+
+    fun chooseSplashSound(on: Boolean) {
+        splashSound = on
+        context?.getSharedPreferences(FILE, 0)?.edit()?.putBoolean("splashSound", on)?.apply()
     }
 
     fun chooseProjectPreviewColour(on: Boolean) {
@@ -251,6 +260,15 @@ fun AppSettingsDialog(vm: CameraController, onDismiss: () -> Unit) {
                     Text(tr("Цветокоррекция в предпросмотре проекта", "Colour grading in project preview"),
                         modifier = Modifier.weight(1f).padding(end = 12.dp))
                     Switch(checked = AppPrefs.projectPreviewColour, onCheckedChange = null)
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    Modifier.fillMaxWidth().toggleable(AppPrefs.splashSound, role = Role.Switch,
+                        onValueChange = AppPrefs::chooseSplashSound).padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(tr("Звук при запуске", "Startup sound"), Modifier.weight(1f).padding(end = 12.dp))
+                    Switch(checked = AppPrefs.splashSound, onCheckedChange = null)
                 }
                 Spacer(Modifier.height(16.dp))
                 Text(tr("Кэш предпросмотра", "Preview cache"), style = MaterialTheme.typography.titleSmall)
